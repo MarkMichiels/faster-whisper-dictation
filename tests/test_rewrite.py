@@ -4,6 +4,7 @@ Never touches the real clipboard, CopyQ, X selections or any network endpoint.
 """
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -588,6 +589,41 @@ class InterpretationTests(unittest.TestCase):
 
 
 class EmailTests(unittest.TestCase):
+    def test_mail_context_inserts_exact_trial_prompt_in_both_languages(self):
+        raw = 'De tweede optie past. / The second option works.'
+        cfg = config(reasoning='never')
+        context = 'From: Sam <sam@example.invalid>\nSubject: Thursday or Friday?'
+        variants = (
+            ('nl', '\nWerkwijze:\n', '5f89dd20eb1ed58144ed614519e8c3734f53ac5d1fa5cfad66dec06b86cbb45c'),
+            ('en', '\nMethod:\n', 'cde59722b7612b7e87410cc661f456b4f9c3a6a5ed92616b8ab54b6e55fbe7d1'),
+        )
+        for language, anchor, digest in variants:
+            for rich in (False, True):
+                with self.subTest(language=language, rich=rich):
+                    messages, _ = rewrite.build_messages(raw, language, context, cfg, rich)
+                    baseline = rewrite.system_prompt(language, cfg, rewrite.word_count(raw), rich)
+                    head, tail = baseline.split(anchor)
+                    prompt = messages[0]['content']
+                    self.assertEqual(prompt.count(anchor), 1)
+                    before, after = prompt.split(anchor)
+                    self.assertTrue(before.startswith(head + '\n'))
+                    self.assertTrue(before.endswith('\n'))
+                    self.assertEqual(after, tail)
+                    paragraph = before[len(head) + 1:-1]
+                    self.assertEqual(hashlib.sha256(paragraph.encode('utf-8')).hexdigest(), digest)
+
+    def test_non_mail_context_leaves_system_prompt_unchanged(self):
+        # Dictating an explicit email alone must not trigger the reply paragraph.
+        raw = 'Dit is een mail. / This is an email.'
+        cfg = config(reasoning='never')
+        for language in ('nl', 'en'):
+            for rich in (False, True):
+                baseline = rewrite.system_prompt(language, cfg, rewrite.word_count(raw), rich)
+                for context in (None, 'Kun je donderdag?'):
+                    with self.subTest(language=language, rich=rich, context=context):
+                        messages, _ = rewrite.build_messages(raw, language, context, cfg, rich)
+                        self.assertEqual(messages[0]['content'].encode(), baseline.encode())
+
     """A clear email gets greeting, body and sign-off; anything else stays body only."""
 
     RAW = ('ja eh dus de levering van de pompen mag vrijdag komen en de factuur volgt later '
