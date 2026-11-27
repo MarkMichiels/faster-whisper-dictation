@@ -169,6 +169,11 @@ SCHEMA: tuple[Setting, ...] = (
        low=0, high=36_500),
     _s('log.context_max_chars', 'int', 0, 'Most characters of context stored per call (beginning and end); '
        '0 = all that was sent.', low=0, high=500_000),
+    _s('benchmark.enabled', 'bool', False, 'Store complete eligible streaming sessions locally (docs/benchmark.md).'),
+    _s('benchmark.directory', 'str?', None, 'Folder name benchmark[-suffix] in ~/.cache/faster-whisper-dictation.'),
+    _s('benchmark.max_sessions', 'int', 40, 'At most this many complete benchmark sessions.', low=1, high=1000),
+    _s('benchmark.max_days', 'int', 7, 'Benchmark retention in days while the service runs.', low=1, high=30),
+    _s('benchmark.max_bytes', 'int', 268435456, 'Benchmark byte budget (WAV and JSON).', low=65536, high=1073741824),
     _s('research.enabled', 'bool', False, 'Research mode (AltGr + double tap): the dictation starts one autonomous '
        'Pi session in the background and its result is pasted (docs/research.md). Off: AltGr dictates normally.'),
     _s('research.pi_bin', 'str?', None, 'Absolute path of the pi executable; research mode needs it.'),

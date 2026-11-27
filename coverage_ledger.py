@@ -179,7 +179,10 @@ class CoverageLedger:
         self.on_digital_silence: Optional[Callable[[], None]] = None
 
     def incident(self, kind: str, **details: Any) -> None:
-        # Journal only; no desktop notifications.
+        # Benchmark sessions must not leak content through the existing journal.
+        if getattr(self, 'benchmark_private', False):
+            for key in ('raw', 'text', 'correction', 'error', 'status', 'result'):
+                details.pop(key, None)
         diagnostic(kind, **details)
 
     def capture(self, data: bytes) -> bytes:
@@ -241,7 +244,7 @@ class CoverageLedger:
                      delivery=None if text else dict(path='none', ok=False, reason=kind),
                      recovery=None)
         self.entries.append(entry)
-        diagnostic('outcome', **entry)
+        self.incident('outcome', **entry)
         if kind == 'decoder_error':
             self.incident(kind, start=start, end=end, error=error)
         elif kind == 'artifact' or ((end-start)/RATE >= 8 and len(text.split()) < (end-start)/RATE/2):
@@ -359,7 +362,7 @@ class CoverageLedger:
                         # No speech energy reached the ledger: decoding it again
                         # only invites a hallucination. Mark sees "zonder geluid".
                         e['recovery'] = dict(text='', silent=True, at=time.time())
-                        diagnostic('recovery_outcome', start=e['start'], end=e['end'], **e['recovery'])
+                        self.incident('recovery_outcome', start=e['start'], end=e['end'], **e['recovery'])
                         continue
                     else:
                         if e['outcome'] == 'decoder_error':
@@ -373,7 +376,7 @@ class CoverageLedger:
                             if reason:
                                 # Inspect each window before joining: a caption or
                                 # silent tail must not hide inside useful speech.
-                                diagnostic('recovery_discarded', start=start, end=end,
+                                self.incident('recovery_discarded', start=start, end=end,
                                            raw=raw, discard_reason=reason, audio=stats)
                                 continue
                             recovered.append(clean_correction(raw, is_artifact))
@@ -388,7 +391,7 @@ class CoverageLedger:
                         e['recovery']['duplicate'] = True  # Checked; nothing new to paste.
                     if raw_text != text:
                         e['recovery']['raw'] = raw_text
-                    diagnostic('recovery_outcome', start=e['start'], end=e['end'], **e['recovery'])
+                    self.incident('recovery_outcome', start=e['start'], end=e['end'], **e['recovery'])
                     if not text:
                         self.incident('unresolved', start=e['start'], end=e['end'])
                 except Exception as exc:
@@ -403,8 +406,7 @@ class CoverageLedger:
                 corrected_entries.extend(entries)
                 for e in entries:
                     e['recovery']['delivery'] = dict(result, at=time.time())
-                # Full text stays in the journal, also when the paste failed.
-                diagnostic('correction_delivery', start=entries[0]['start'], end=entries[-1]['end'],
+                self.incident('correction_delivery', start=entries[0]['start'], end=entries[-1]['end'],
                            correction=correction, **dict(result, at=time.time()))
             if inline and recovered_texts:
                 diagnostic('corrections_inline', ranges=len(recovered_texts))
@@ -417,7 +419,7 @@ class CoverageLedger:
                     result = deliver(status)
                 except Exception as exc:
                     result = dict(ok=False, path='exception', error=str(exc))
-                diagnostic('stop_status_delivery', status=status, **dict(result, at=time.time()))
+                self.incident('stop_status_delivery', status=status, **dict(result, at=time.time()))
             diagnostic('stop_summary', samples=self.samples, ranges=len(self.entries),
                        suspects=len(targets), corrections=len(corrections),
                        inline_corrections=len(recovered_texts) if inline else 0,

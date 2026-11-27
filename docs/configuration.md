@@ -166,6 +166,11 @@ table and `config.example.yaml` in step with the code.
 | `log.text_days` | int | `90` | 0–36500 |  |  | Days the text (context, dictation, answer) is kept; then wiped, metadata stays; 0 = keep text. |
 | `log.meta_days` | int | `730` | 0–36500 |  |  | Days a row (time, model, duration, cost, status) is kept; 0 = keep. |
 | `log.context_max_chars` | int | `0` | 0–500000 |  |  | Most characters of context stored per call (beginning and end); 0 = all that was sent. |
+| `benchmark.enabled` | bool | `false` |  |  |  | Store complete eligible streaming sessions locally (docs/benchmark.md). |
+| `benchmark.directory` | string or null | `null` |  |  |  | Folder name benchmark[-suffix] in ~/.cache/faster-whisper-dictation. |
+| `benchmark.max_sessions` | int | `40` | 1–1000 |  |  | At most this many complete benchmark sessions. |
+| `benchmark.max_days` | int | `7` | 1–30 |  |  | Benchmark retention in days while the service runs. |
+| `benchmark.max_bytes` | int | `268435456` | 65536–1073741824 |  |  | Benchmark byte budget (WAV and JSON). |
 | `research.enabled` | bool | `false` |  |  |  | Research mode (AltGr + double tap): the dictation starts one autonomous Pi session in the background and its result is pasted (docs/research.md). Off: AltGr dictates normally. |
 | `research.pi_bin` | string or null | `null` |  |  |  | Absolute path of the pi executable; research mode needs it. |
 | `research.node_bin` | string or null | `null` |  |  |  | Absolute path of node when it is not on the service PATH (e.g. nvm); null = node from PATH. |

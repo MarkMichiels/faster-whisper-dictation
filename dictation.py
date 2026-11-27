@@ -231,14 +231,14 @@ def sanitize_transcript(text, drop_phrases=True, space_runs=True, ellipsis_style
     Returns '' when the chunk should not be typed at all.
     """
     if drop_phrases and (is_hallucination(text) or is_standalone_thanks(text)):
-        print('[filter] Dropped silence artefact: %r' % text.strip())
+        print('[filter] Dropped silence artefact')
         return ''
     cleaned = text
     if space_runs:
         cleaned = break_rule_runs(cleaned)
     cleaned = format_ellipsis(cleaned, ellipsis_style)
     if cleaned != text:
-        print('[filter] Rewrote pause run: %r -> %r' % (text.strip(), cleaned.strip()))
+        print('[filter] Rewrote pause run')
     return cleaned
 
 
@@ -525,6 +525,7 @@ class StreamingRecorder:
                 frames_per_buffer=self.FRAMES_PER_BUFFER, input=True)
         except Exception as exc:
             p.terminate()
+            self.benchmark_incomplete = True
             if self.ledger:
                 self.ledger.incident('capture_open_error', error=str(exc))
             threading.Thread(target=self.on_auto_stop, daemon=True).start()
@@ -551,14 +552,17 @@ class StreamingRecorder:
                     data = stream.read(self.FRAMES_PER_BUFFER, exception_on_overflow=True)
                 except OSError as exc:
                     if getattr(exc, 'errno', None) != INPUT_OVERFLOWED_ERRNO:
+                        self.benchmark_incomplete = True
                         if self.ledger:
-                            self.ledger.incident('capture_error', error=str(exc))
+                            self.ledger.incident('capture_error', error=type(exc).__name__)
                         threading.Thread(target=self.on_auto_stop, daemon=True).start()
                         break
                     # Log only: a notification per overflow would flood the desktop.
-                    diagnostic('capture_overflow', error=str(exc))
+                    self.benchmark_incomplete = True
+                    diagnostic('capture_overflow', error=type(exc).__name__)
                     continue
                 except Exception as exc:
+                    self.benchmark_incomplete = True
                     if self.ledger:
                         self.ledger.incident('capture_error', error=str(exc))
                     threading.Thread(target=self.on_auto_stop, daemon=True).start()
@@ -569,6 +573,7 @@ class StreamingRecorder:
                     if data:
                         self._raw_frames.append(data)
                 if self.ledger and self.ledger.samples >= MAX_SECONDS * RATE:
+                    self.benchmark_sample_limit = True
                     self.ledger.incident('duration_limit', seconds=MAX_SECONDS)
                     threading.Thread(target=self.on_auto_stop, daemon=True).start()
                     break
@@ -579,6 +584,9 @@ class StreamingRecorder:
         return
 
     def _enqueue(self, audio, boundary, start):
+        if getattr(self, 'benchmark_capture', None) is not None:
+            import benchmark
+            benchmark.event(self, 'enqueue', self._buffer_offset + start, len(audio), boundary)
         if getattr(self, 'ledger', None):
             self.transcription_queue.put((audio.copy(), boundary, self._buffer_offset + start))
         else:
@@ -604,7 +612,7 @@ class StreamingRecorder:
         audio_int16 = np.frombuffer(raw, dtype=np.int16)
         return audio_int16.astype(np.float32) / 32768.0
 
-    def _check_and_send_chunks(self):
+    def _check_and_send_chunks(self, spawn_stop=True):
         """Run VAD on accumulated audio and send completed speech chunks.
 
         Returns True if auto-stop was triggered, False otherwise.
@@ -640,12 +648,18 @@ class StreamingRecorder:
         except Exception:
             pass  # diagnostics must not change delivery or the stop decision
 
+        if getattr(self, 'benchmark_capture', None) is not None:
+            import benchmark
+            benchmark.event(self, 'vad', self._buffer_offset, audio_end, timestamps,
+                            trailing_silence_s, stop)
+
         # Auto-stop if trailing silence exceeds threshold
         if stop:
             print('[VAD] %.0fs trailing silence — auto-stopping' % trailing_silence_s)
             # Fire callback in separate thread to avoid deadlock
             # (App._auto_stop() joins the VAD thread, which is us)
-            threading.Thread(target=self.on_auto_stop, daemon=True).start()
+            if spawn_stop:
+                threading.Thread(target=self.on_auto_stop, daemon=True).start()
             return True
 
         if not timestamps:
@@ -849,7 +863,7 @@ class TranscriptionWorker:
                 elif not re.search(r'\w', text):
                     text = retry
             except Exception as exc:
-                print('[recovery] Retry failed; retaining first decode: %s' % exc)
+                print('[recovery] Retry failed; retaining first decode: %s' % type(exc).__name__)
             if suspect_decode(text, duration):
                 print('[recovery] Unresolved suspect decode; stop ledger will check')
 
@@ -865,9 +879,11 @@ class TranscriptionWorker:
         # artefact filter, before delivery, the rolling context, the stop
         # check's corrections and rewrite mode, which all start from this text.
         # The raw decode (last_raw) stays as Whisper heard it.
+        self.last_before_replacements = text
         replacements = getattr(self, 'replacements', None) or REPLACEMENTS
         if replacements:
             text = replacements.apply(text)
+        self.last_after_replacements = text
 
         # A dropped artefact must not enter the rolling prompt either: feeding
         # 'TV Gelderland 2021' back as context makes the next chunk repeat it.
@@ -898,7 +914,8 @@ class OomRecovery:
     class BudgetExceeded(RuntimeError):
         pass
 
-    def __init__(self, gpu_decode, load_cpu_worker, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, gpu_decode, load_cpu_worker, clock=time.monotonic, sleep=time.sleep, on_cpu_decode=None):
+        self.on_cpu_decode = on_cpu_decode
         self.gpu_decode = gpu_decode
         self.load_cpu_worker = load_cpu_worker
         self.clock, self.sleep = clock, sleep
@@ -985,6 +1002,8 @@ class OomRecovery:
         self.counts['cpu_ok'] += 1
         diagnostic('oom_recovery', route='cpu', ok=True, window_s=seconds,
                    load_s=box.get('load_s'), decode_s=round(box['decode_s'], 2))
+        if self.on_cpu_decode is not None:
+            self.on_cpu_decode(self.cpu_worker, audio, box['text'])
         return box['text']
 
     def _release(self):
@@ -2128,6 +2147,15 @@ class App():
                 self.llm_log = llm_log.from_settings(args.settings, diagnostic)
             except Exception as exc:  # never stop dictation for the log
                 diagnostic('llm_log_unavailable', error=type(exc).__name__)
+        self.benchmark_store = None
+        self.benchmark_private = bool(getattr(args, 'settings', None) is not None
+                                      and args.settings.get('benchmark.enabled'))
+        if self.benchmark_private:
+            try:
+                import benchmark
+                self.benchmark_store = benchmark.from_settings(args.settings, diagnostic)
+            except Exception as exc:
+                diagnostic('benchmark_unavailable', error=type(exc).__name__)
         self.status = self._make_status_box()
         # Research mode (AltGr + double tap): optional; off by default.
         self.research_config, self.research_reason, self.research_runner = None, 'disabled', None
@@ -2226,9 +2254,23 @@ class App():
             model_options=dict(cpu_threads=OomRecovery.CPU_THREADS, local_files_only=True))
 
     def _stop_check(self, ledger, deliver, **options):
-        recovery = OomRecovery(
-            lambda audio: self.transcription_worker.transcribe_chunk(audio, recovery=True),
-            self._load_cpu_recovery_worker)
+        if getattr(ledger, 'benchmark_capture', None) is not None:
+            import benchmark
+
+            def observe(worker, audio, text):
+                benchmark.event(ledger, 'recovery', worker, audio, text)
+
+            def decode(audio):
+                worker = self.transcription_worker
+                text = worker.transcribe_chunk(audio, recovery=True)
+                observe(worker, audio, text)
+                return text
+
+            recovery = OomRecovery(decode, self._load_cpu_recovery_worker, on_cpu_decode=observe)
+        else:
+            recovery = OomRecovery(
+                lambda audio: self.transcription_worker.transcribe_chunk(audio, recovery=True),
+                self._load_cpu_recovery_worker)
         try:
             return ledger.finish(recovery.decode, deliver, is_artifact=is_hallucination,
                                  discard_recovery=transcript_discard_reason, **options)
@@ -2330,8 +2372,20 @@ class App():
             ledger=self.ledger,
         )
         session.recorder = self.recorder
+        if getattr(self, 'benchmark_private', False):
+            self.ledger.benchmark_private = True
+        store = getattr(self, 'benchmark_store', None)
+        if store is not None:
+            try:
+                import benchmark
+                session.benchmark_capture = benchmark.Capture(store, self.args, session, REPLACEMENTS)
+                self.recorder.benchmark_capture = self.ledger.benchmark_capture = session.benchmark_capture
+            except Exception as exc:
+                store.warn('capture_setup', exc)
         self.recorder.start()
         session.target_wid = self.replayer.window_id()
+        if getattr(session, 'benchmark_capture', None) is not None:
+            benchmark.event(session, 'check_focus', self.replayer, session.target_wid)
         if rewrite_mode:
             # Read once, now: after the recorder (no audio lost) and before
             # anything of this session pastes. Never read again.
@@ -2457,7 +2511,7 @@ class App():
         self.active = False
         return True
 
-    def _auto_stop(self, session=None):
+    def _auto_stop(self, session=None, trigger='auto'):
         """Auto-stop: double beep to distinguish from manual stop."""
         if session is not None and session is not getattr(self, 'session', None):
             # Silence timeout of an older session: stop only its own recorder,
@@ -2469,7 +2523,7 @@ class App():
         if not self.active:
             return None
 
-        self._mark_stopped(getattr(self, 'session', None), 'auto')
+        self._mark_stopped(getattr(self, 'session', None), trigger)
         print('Auto-stopping (silence timeout) ...')
         self.beep("finish_recording", wait=True)
         self.beep("finish_recording", wait=False)
@@ -2486,7 +2540,7 @@ class App():
     def timer_stop(self):
         print('Timer stop')
         self.ledger.incident('timer_stop')
-        self._auto_stop()
+        self._auto_stop(trigger='timer')
 
     def _mark_stopped(self, session, trigger, button=None):
         """Remember when and how the session stopped, for the paste guard. Never raises."""
@@ -2495,6 +2549,7 @@ class App():
                 return
             session.stopped_at = time.monotonic()
             session.stop_mouse = trigger == 'mouse'
+            session.benchmark_stop_source = trigger
             meta = dict(button=button) if button else {}
             diagnostic('session_stop', trigger=trigger, **meta)
         except Exception:
@@ -2551,14 +2606,21 @@ class App():
             diagnostic('paste_guard', mode=getattr(session, 'mode', None), **meta)
         except Exception:
             pass  # the journal line must never block a paste
+        if getattr(self, 'benchmark_private', False):
+            kwargs['echo'] = False
         try:
             if hold:
                 if getattr(session, 'held_texts', None) is None:
                     session.held_texts = []
                 session.held_texts.append(text)
                 joined = ''.join(session.held_texts).strip()
-                return self.replayer.type_text(joined, hold=hold, **kwargs)
-            return self.replayer.type_text(text, **kwargs)
+                result = self.replayer.type_text(joined, hold=hold, **kwargs)
+            else:
+                result = self.replayer.type_text(text, **kwargs)
+            if getattr(session, 'benchmark_capture', None) is not None:
+                import benchmark
+                benchmark.event(session, 'paste', text, result, kwargs.get('html'))
+            return result
         finally:
             session.last_paste_at = time.monotonic()
 
@@ -2567,6 +2629,9 @@ class App():
         the reply field may be in another window than the selected text."""
         if session is not None and getattr(session, 'rewrite', False) and session.paste_wid is None:
             session.paste_wid = self.replayer.window_id()
+            if getattr(session, 'benchmark_capture', None) is not None:
+                import benchmark
+                benchmark.event(session, 'check_focus', self.replayer, session.paste_wid)
 
     def toggle_language(self):
         """Toggle transcription language between nl and en."""
@@ -2676,7 +2741,10 @@ class App():
                     # made of it is not Mark's voice. Never paste it, and keep it
                     # out of the next decode's prompt. Quiet but plausible short
                     # text (peak above the floor) is still pasted.
-                    print('[filter] Dropped text on silent audio: %r (%s)' % (text.strip(), audio))
+                    if getattr(self, 'benchmark_private', False):
+                        print('[filter] Dropped text on silent audio')
+                    else:
+                        print('[filter] Dropped text on silent audio: %r (%s)' % (text.strip(), audio))
                     raw, text = raw or text, ''
                     reset = getattr(self.transcription_worker, 'reset_context', None)
                     if reset:
@@ -2686,12 +2754,17 @@ class App():
                                            audio=audio, discard_reason=discard)
                 elapsed = time.time() - t0
                 audio_dur = len(merged) / StreamingRecorder.SAMPLE_RATE
-                print('[transcribe] %.1fs audio (%d part%s) -> %.1fs processing: "%s"'
-                      % (audio_dur, n_parts, '' if n_parts == 1 else 's', elapsed, text.strip()))
+                if getattr(session, 'benchmark_capture', None) is not None:
+                    import benchmark
+                    benchmark.event(session, 'chunk', entry_start, len(merged), self.transcription_worker,
+                                    raw, text, elapsed)
+                print('[transcribe] %.1fs audio (%d part%s) -> %.1fs processing%s'
+                      % (audio_dur, n_parts, '' if n_parts == 1 else 's', elapsed,
+                         '' if getattr(self, 'benchmark_private', False) else ': "%s"' % text.strip()))
                 if text.strip():
                     typing_queue.put((text, entry) if ledger else text)
             except Exception as e:
-                print('[transcribe] Error: %s' % e)
+                print('[transcribe] Error: %s' % (type(e).__name__ if getattr(self, 'benchmark_private', False) else e))
                 if ledger and entry is None:
                     ledger.outcome(entry_start, entry_start + len(merged), error=str(e))
 
@@ -2700,6 +2773,9 @@ class App():
             if item is None:
                 # Sentinel: end of stream — paste whatever is still buffered.
                 flush()
+                if getattr(session, 'benchmark_capture', None) is not None:
+                    import benchmark
+                    benchmark.event(session, 'snapshot', session, self.transcription_worker)
                 typing_queue.put(None)
                 break
 
@@ -2723,6 +2799,11 @@ class App():
                 self._rewrite_session(session)
             else:
                 self._typing_session(session)
+        except Exception:
+            capture = getattr(session, 'benchmark_capture', None)
+            if capture is not None:
+                capture.excluded = True
+            raise
         finally:
             # Never leave a stale "afronden" behind after an unexpected error.
             if not getattr(session, 'status_final', True) and getattr(self, 'status', None) is not None \
@@ -2730,6 +2811,10 @@ class App():
                 self.status.clear()
                 self._dictation_box_until = 0.0
                 self._box_writes = getattr(self, '_box_writes', 0) + 1
+            capture = getattr(session, 'benchmark_capture', None)
+            if capture is not None and not capture.deferred:
+                import benchmark
+                benchmark.event(session, 'finish', session, session.context)
             # Context is reply material for this one session only.
             session.context = None
             # Release the next session even if this one failed.
@@ -2775,6 +2860,9 @@ class App():
             print('Session ended.')
 
     def _deliver_rewrite(self, session, raw, status):
+        capture = getattr(session, 'benchmark_capture', None)
+        if capture is not None:
+            capture.meta['llm_input'] = raw
         if not raw:
             diagnostic('rewrite_skipped', reason='no_text')
             self._status(session, 'mic_silent' if getattr(session, 'mic_silent', False) else 'nothing',
@@ -2794,6 +2882,9 @@ class App():
                                  getattr(self, 'rewrite_reason', None),
                                  spoken=spoken if isinstance(spoken, str) else None,
                                  rich=not getattr(session, 'terminal_mode', False))
+        if capture is not None:
+            capture.meta['rewrite'] = dict(ok=result.ok, model=(getattr(result, 'meta', None) or {}).get('model'),
+                                           answer=getattr(result, 'answer', None), text=result.text)
         text = result.text
         if status:
             text = text + '\n\n' + '\n'.join(status)
@@ -2869,6 +2960,11 @@ class App():
             context_secret=bool(getattr(session, 'context_secret', False)),
             language=language, raw=raw, run=None, shown=None, writes=None,
             form=research.result_form(raw, session.context))
+        capture = getattr(session, 'benchmark_capture', None)
+        if capture is not None:
+            capture.deferred = True
+            job.benchmark_capture = capture
+            job.benchmark_session = session
         self._research_job = job
         runner = getattr(self, 'research_runner', None)
 
@@ -2876,7 +2972,12 @@ class App():
             job.step, job.steps = step, steps
 
         def on_finish(outcome):
-            self._research_finished(job, outcome)
+            try:
+                self._research_finished(job, outcome)
+            finally:
+                if capture is not None:
+                    capture.frames = ()
+                    job.benchmark_session = job.benchmark_capture = None
 
         try:
             prompt = research.build_prompt(raw, job.context, language, getattr(self, 'rewrite_config', None))
@@ -2889,6 +2990,9 @@ class App():
         else:
             busy = runner is not None and run is None
         if run is None:
+            if capture is not None:
+                capture.deferred = False
+                job.benchmark_session = job.benchmark_capture = None
             job.phase, job.step = 'failed', 'busy' if busy else 'start_failed'
             job.context = None
             self.beep('rewrite_failed', wait=False)
@@ -2997,6 +3101,14 @@ class App():
                    **{k: v for k, v in delivery.items()
                       if k in ('path', 'paste', 'focus_ok', 'ownership', 'app', 'refocused')})
         self._log_research(job, outcome, delivered)
+        capture = getattr(job, 'benchmark_capture', None)
+        if capture is not None:
+            import benchmark
+            capture.meta['research'] = dict(status=outcome.status, delivered=delivered, text=outcome.text,
+                                            model=getattr(getattr(self, 'research_config', None), 'model', None))
+            if delivered == 'pasted':
+                benchmark.event(job, 'paste', plain, delivery, html)
+            benchmark.event(job, 'finish', job.benchmark_session, job.context)
         job.context = job.raw = None
 
     def _research_paste_guard(self, job):

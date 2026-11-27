@@ -81,6 +81,13 @@ log:
   # meta_days: 730    # Days a row (time, model, duration, cost, status) is kept; 0 = keep.
   # context_max_chars: 0    # Most characters of context stored per call (beginning and end); 0 = all that was sent.
 
+benchmark:
+  # enabled: false    # Store complete eligible streaming sessions locally (docs/benchmark.md).
+  # directory: null    # Folder name benchmark[-suffix] in ~/.cache/faster-whisper-dictation.
+  # max_sessions: 40    # At most this many complete benchmark sessions.
+  # max_days: 7    # Benchmark retention in days while the service runs.
+  # max_bytes: 268435456    # Benchmark byte budget (WAV and JSON).
+
 research:
   # enabled: false    # Research mode (AltGr + double tap): the dictation starts one autonomous Pi session in the background and its result is pasted (docs/research.md). Off: AltGr dictates normally.
   # pi_bin: null    # Absolute path of the pi executable; research mode needs it.
