@@ -34,6 +34,11 @@ HEX = re.compile(r'[0-9a-f]{7,}', re.I)
 UUID = re.compile(r'[0-9a-f-]{20,}', re.I)
 DECIMAL = re.compile(r'\d{1,8}(?:[.,]\d{1,8}){0,3}')
 SENTENCE_BREAK = re.compile(r'(?<=[.!?…])\s+|\n+')
+# Skip Markdown prefixes only at a structural start, not in inline prose.
+KEYWORD_PROSE_START = re.compile(
+    r'''(?:\A|[\r\n|]|[.!?…:][*_`"”’)\]]*\s)'''
+    r'''(?:[^\S\r\n]|[#>*_`"“‘(\[]|(?:[-+]|\d+[.)])(?=[^\S\r\n]))*'''
+)
 
 
 def extract_keywords(answer: str, *, supplied: bool = False) -> tuple[tuple[str, ...], str]:
@@ -42,6 +47,7 @@ def extract_keywords(answer: str, *, supplied: bool = False) -> tuple[tuple[str,
     if filter_secrets(answer)[1]:
         return (), 'secret'
     prose = NETWORK_OR_PATH.sub(' ', FENCE.sub(' ', answer))
+    prose_starts = set() if supplied else {m.end() for m in KEYWORD_PROSE_START.finditer(prose)}
     seen: dict[str, tuple[int, int, str]] = {}
     counts: Counter[str] = Counter()
     for match in CHUNKS.finditer(prose):
@@ -55,7 +61,7 @@ def extract_keywords(answer: str, *, supplied: bool = False) -> tuple[tuple[str,
             continue  # links, filenames, email etc., not fragments of them
         elif len(word) >= 2 and (word.isupper() or any(ch.isupper() or ch.isdigit() for ch in word[1:])):
             rank = 4
-        elif len(word) >= 3 and word[0].isupper():
+        elif len(word) >= 3 and word[0].isupper() and match.start() not in prose_starts:
             rank = 3
         elif len(word) >= (2 if supplied else 6):
             rank = 1
