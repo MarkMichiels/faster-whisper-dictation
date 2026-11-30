@@ -111,6 +111,23 @@ class ChatContextTests(TestCase):
         self.assertEqual(wfl_result(payload(dict(ctx, selection=selection, focused_at=NOW - 1001))).reason,
                          'stale_snapshot')
 
+    def test_selection_accepts_terms_and_requires_composer_state(self):
+        ctx = dict(surface='pi_dash_app', active_origin=DASHBOARD_ORIGIN, focused_at=NOW,
+                   updated_at=NOW - 500_000, keywords=['GPIO', 'ANSWER'])
+        selected = dict(keywords=['cuda', 'GPIO'], added_at=NOW - 600_000, state='composer')
+        for state in ('composer', 'sent'):
+            decision = wfl_result(payload(dict(ctx, selection=dict(selected, state=state))))
+            self.assertEqual(decision.keywords, ('GPIO', 'cuda', 'ANSWER'))
+            self.assertEqual(PromptWindow(decision.keywords, simple_tokenizer(), 2).build(), ('GPIO.', 1, 2))
+        expired = dict(selected, added_at=NOW - 600_001)
+        self.assertEqual(set(wfl_result(payload(dict(ctx, selection=expired))).keywords), {'GPIO', 'ANSWER'})
+        secret = dict(selected, keywords=['password:', 'fake-value'])
+        refusal = wfl_result(payload(dict(ctx, selection=secret)))
+        self.assertEqual((refusal.reason, refusal.keywords), ('secret', ()))
+        for invalid in (dict(selected, text='GPIO'), dict(selected, keywords=['GPIO'] * 33),
+                        {k: v for k, v in selected.items() if k != 'state'}, dict(selected, state=None)):
+            self.assertEqual(wfl_result(payload(dict(ctx, selection=invalid))).reason, 'bad_payload')
+
     def test_single_fixed_get_http_errors_and_timeout(self):
         with patch('wfl_chat_source.subprocess.run') as run:
             run.return_value = subprocess.CompletedProcess([], 0, FIXTURE.read_bytes() + b'200')

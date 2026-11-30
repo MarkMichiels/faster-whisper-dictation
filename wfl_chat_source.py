@@ -47,17 +47,30 @@ def _unique_object(pairs):
     return obj
 
 
-def _fresh_selection(selection, now_ms: int, max_age_s: int) -> str | None:
+def _wire_terms(terms) -> tuple[str, ...]:
+    if (not isinstance(terms, list) or len(terms) > MAX_TERMS
+            or any(not isinstance(term, str) or not 1 <= len(term) <= MAX_TERM_CHARS for term in terms)):
+        raise SourceFailure(SourceIssue.INVALID)
+    return tuple(terms)
+
+
+def _fresh_selection(selection, now_ms: int, max_age_s: int) -> str | tuple[str, ...] | None:
     if selection is None:
         return None
-    if (not isinstance(selection, dict) or set(selection) - {'state'} != {'text', 'added_at'}
-            or ('state' in selection and selection['state'] not in ('composer', 'sent'))):
+    if (not isinstance(selection, dict) or set(selection) not in (
+            {'text', 'added_at', 'state'}, {'keywords', 'added_at', 'state'})
+            or selection['state'] not in ('composer', 'sent')):
         raise SourceFailure(SourceIssue.INVALID)
-    text, added_at = selection['text'], selection['added_at']
-    if (not isinstance(text, str) or len(text) > MAX_ANSWER_CHARS or type(added_at) is not int
-            or not 0 < added_at <= now_ms):
+    added_at = selection['added_at']
+    if type(added_at) is not int or not 0 < added_at <= now_ms:
         raise SourceFailure(SourceIssue.INVALID)
-    return text if max_age_s > 0 and now_ms - added_at <= max_age_s * 1000 else None
+    if 'text' in selection:
+        material = selection['text']
+        if not isinstance(material, str) or len(material) > MAX_ANSWER_CHARS:
+            raise SourceFailure(SourceIssue.INVALID)
+    else:
+        material = _wire_terms(selection['keywords'])
+    return material if max_age_s > 0 and now_ms - added_at <= max_age_s * 1000 else None
 
 
 def parse_snapshot(body: bytes, now_ms: int, selection_max_age_s: int) -> ContextInput:
@@ -94,11 +107,7 @@ def parse_snapshot(body: bytes, now_ms: int, selection_max_age_s: int) -> Contex
         if not isinstance(ctx['text'], str):
             raise SourceFailure(SourceIssue.INVALID)
         return ContextInput(text=ctx['text'], selection=selection)
-    terms = ctx['keywords']
-    if (not isinstance(terms, list) or len(terms) > MAX_TERMS
-            or any(not isinstance(term, str) or not 1 <= len(term) <= MAX_TERM_CHARS for term in terms)):
-        raise SourceFailure(SourceIssue.INVALID)
-    return ContextInput(keywords=tuple(terms), selection=selection)
+    return ContextInput(keywords=_wire_terms(ctx['keywords']), selection=selection)
 
 
 def read(deadline: float, *, selection_max_age_s: int) -> ContextInput:
