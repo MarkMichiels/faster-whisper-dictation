@@ -72,6 +72,7 @@ class ContextInput:
     """Validated source observation. The common pipeline still filters its content."""
     text: str | None = None
     keywords: tuple[str, ...] | None = None
+    selection: str | None = None  # optional, already freshness-checked by the source
 
 
 class SourceIssue(Enum):
@@ -119,16 +120,27 @@ def capture(source: ContextSource, deadline: float) -> Lookup:
         return Lookup('timeout', source=source.name)
     if sample is None:
         return Lookup('no_context', source=source.name)
-    if isinstance(sample, ContextInput):
-        if isinstance(sample.text, str) and sample.keywords is None:
-            words, reason = extract_keywords(sample.text)
-            return Lookup(reason, words, source=source.name)
-        terms = sample.keywords
-        if (sample.text is None and isinstance(terms, tuple) and len(terms) <= MAX_TERMS
-                and all(isinstance(term, str) and 1 <= len(term) <= MAX_TERM_CHARS for term in terms)):
-            words, reason = extract_keywords(' '.join(terms), supplied=True)
-            return Lookup(reason, words, source=source.name)
-    return Lookup('bad_payload', source=source.name)
+    if not isinstance(sample, ContextInput) or (sample.selection is not None
+            and (not isinstance(sample.selection, str) or len(sample.selection) > MAX_ANSWER_CHARS)):
+        return Lookup('bad_payload', source=source.name)
+    terms = sample.keywords
+    if isinstance(sample.text, str) and len(sample.text) <= MAX_ANSWER_CHARS and terms is None:
+        words, reason = extract_keywords(sample.text)
+    elif (sample.text is None and isinstance(terms, tuple) and len(terms) <= MAX_TERMS
+            and all(isinstance(term, str) and 1 <= len(term) <= MAX_TERM_CHARS for term in terms)):
+        words, reason = extract_keywords(' '.join(terms), supplied=True)
+    else:
+        return Lookup('bad_payload', source=source.name)
+    if reason == 'secret':
+        return Lookup(reason, source=source.name)
+    if sample.selection:
+        selected, selection_reason = extract_keywords(sample.selection)
+        if selection_reason == 'secret':
+            return Lookup('secret', source=source.name)
+        # The window tries these first, even when the reply contains the same term.
+        selected_keys = {word.casefold() for word in selected}
+        words = selected + tuple(word for word in words if word.casefold() not in selected_keys)
+    return Lookup('ready' if words else reason, words, source=source.name)
 
 
 # Shared across sessions: a broken future provider cannot accumulate readers.

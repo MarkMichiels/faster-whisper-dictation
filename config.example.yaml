@@ -43,6 +43,7 @@ recognition:
   # replacements_file: null    # Path of a replacement list (wrong form -> right form) applied to every recognised chunk; null = none.
   # chat_context: false    # Bias streaming recognition using a verified visible Pi-Dash chat. No effect without a verified chat source.
   # chat_context_tokens: 200    # Maximum Whisper prompt tokens in chat-context mode.
+  # chat_context_selection_max_age_s: 600    # Maximum age of an add-to-chat selection; 0 = off.
 
 output:
   # hallucination_filter: true    # Drop chunks that are only a known silence artefact.

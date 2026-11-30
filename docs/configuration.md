@@ -138,6 +138,7 @@ table and `config.example.yaml` in step with the code.
 | `recognition.replacements_file` | string or null | `null` |  |  |  | Path of a replacement list (wrong form -> right form) applied to every recognised chunk; null = none. |
 | `recognition.chat_context` | bool | `false` |  |  |  | Bias streaming recognition using a verified visible Pi-Dash chat. No effect without a verified chat source. |
 | `recognition.chat_context_tokens` | int | `200` | 16–200 |  |  | Maximum Whisper prompt tokens in chat-context mode. |
+| `recognition.chat_context_selection_max_age_s` | int | `600` | ≥ 0 |  |  | Maximum age of an add-to-chat selection; 0 = off. |
 | `output.hallucination_filter` | bool | `true` |  | `--no-hallucination-filter` |  | Drop chunks that are only a known silence artefact. |
 | `output.space_rule_runs` | bool | `true` |  | `--no-space-rule-runs` |  | Type '***' as '* * *' so it never renders as Markdown. |
 | `output.ellipsis_style` | string | `space` | space \| single \| keep | `--ellipsis-style` |  | How '...' is typed: space, single or keep. |
@@ -201,7 +202,10 @@ Notes:
 - `recognition.chat_context` is an opt-in streaming experiment. It makes one
   50 ms loopback read of the [focused-chat snapshot](wfl_chat_context.md) after
   audio starts. Leave it off until the dashboard serves that contract. It never
-  guesses from the window title, Chrome app class, or recent sessions. The
+  guesses from the window title, Chrome app class, or recent sessions. Terms
+  from a fresh add-to-chat selection get first use of the prompt budget, then
+  terms from the latest reply. The selection expires after 600 seconds by
+  default; `recognition.chat_context_selection_max_age_s: 0` ignores it. The
   feature never changes batch mode or the prompt-free recovery pass. A zero
   `streaming.context_chars` also disables it. Its own journal events and benchmark
   fields contain only counts, source, skip reasons, and timing, not prompt or

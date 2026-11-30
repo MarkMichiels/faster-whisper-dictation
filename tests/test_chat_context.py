@@ -12,21 +12,23 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 
 from chat_context import (LOOKUP_S, ContextInput, ContextSource, Lookup, Pending, PromptWindow,
                           capture, extract_keywords)
-from wfl_chat_source import DASHBOARD_ORIGIN, ENDPOINT, WFL_SOURCE, get_snapshot, parse_snapshot
+from wfl_chat_source import DASHBOARD_ORIGIN, ENDPOINT, get_snapshot, parse_snapshot, wfl_source
 import coverage_ledger
 import settings
 from test_recovery import logic, worker
 
 NOW = 1_800_000_000_000
 FIXTURE = Path(__file__).with_name('fixtures') / 'wfl_chat_context.json'
+SELECTION_AGE = settings.BY_PATH['recognition.chat_context_selection_max_age_s'].default
+WFL_SOURCE = wfl_source(SELECTION_AGE)
 
 
 def payload(context):
     return json.dumps(dict(version=1, context=context)).encode()
 
 
-def wfl_result(body):
-    fixture = ContextSource('wfl_fixture', lambda _: parse_snapshot(body, NOW))
+def wfl_result(body, max_age_s=SELECTION_AGE):
+    fixture = ContextSource('wfl_fixture', lambda _: parse_snapshot(body, NOW, max_age_s))
     return capture(fixture, monotonic() + 1)
 
 
@@ -38,16 +40,23 @@ def simple_tokenizer():
 
 class ChatContextTests(TestCase):
     def test_focus_snapshot_contract_and_fail_closed(self):
-        self.assertEqual(set(wfl_result(FIXTURE.read_bytes()).keywords), {'GPIO', 'Elodie', 'kalibratie'})
+        fixture_words = wfl_result(FIXTURE.read_bytes()).keywords
+        self.assertEqual(fixture_words[0], 'STM32')
+        self.assertEqual(set(fixture_words), {'STM32', 'GPIO', 'Elodie', 'kalibratie'})
         self.assertEqual(wfl_result(payload(None)).reason, 'no_focused_chat')
         ctx = dict(surface='pi_dash_app', active_origin=DASHBOARD_ORIGIN,
                    focused_at=NOW, updated_at=NOW, keywords=['GPIO', 'cuda', 'the', 'gpio'])
         self.assertEqual(set(wfl_result(payload(ctx)).keywords), {'GPIO', 'cuda'})
         self.assertEqual(wfl_result(payload(dict(ctx, keywords=['password:', 'fake-value']))).reason, 'secret')
         for key in ('focused_at', 'updated_at'):
-            for stamp in (NOW - 1001, NOW + 1):
-                self.assertEqual(wfl_result(payload({**ctx, key: stamp})).reason, 'stale_snapshot')
-            self.assertEqual(wfl_result(payload({**ctx, key: True})).reason, 'bad_payload')
+            for stamp in (0, NOW + 1, True):
+                self.assertEqual(wfl_result(payload({**ctx, key: stamp})).reason, 'bad_payload')
+        self.assertEqual(wfl_result(payload(dict(ctx, updated_at=NOW - 120_000))).reason, 'ready')
+        self.assertEqual(wfl_result(payload(dict(ctx, focused_at=NOW - 1001))).reason, 'stale_snapshot')
+        self.assertEqual(wfl_result(payload(dict(ctx, focused_at=NOW - 120_000,
+                                                 focus_proof='live_state'))).reason, 'ready')
+        self.assertEqual(wfl_result(payload(dict(ctx, focused_at=NOW - 120_000,
+                                                 focus_proof='unknown'))).reason, 'bad_payload')
         for malformed in (b'{', b'{"version":1,"version":1,"context":null}', b'[]',
                           b'{"version":true,"context":null}', payload(dict(ctx, text='GPIO')),
                           payload(dict(ctx, keywords=['GPIO'] * 33))):
@@ -70,6 +79,37 @@ class ChatContextTests(TestCase):
         # If another tab is now active, the producer clears the observation.
         self.assertEqual(wfl_result(payload(None)).reason, 'no_focused_chat')
         self.assertEqual(wfl_result(payload(dict(ctx, focused_at=NOW - 1001))).reason, 'stale_snapshot')
+
+    def test_add_to_chat_selection_priority_expiry_and_fail_closed(self):
+        self.assertEqual(SELECTION_AGE, 600)
+        ctx = dict(surface='chrome_tab', active_origin=DASHBOARD_ORIGIN, focused_at=NOW,
+                   updated_at=NOW - 500_000, text='ANSWER GPIO')
+        selection = dict(text='GPIO STM32', added_at=NOW - 600_000, state='composer')
+        decision = wfl_result(payload(dict(ctx, selection=selection)))
+        self.assertEqual(decision.keywords, ('STM32', 'GPIO', 'ANSWER'))
+        window = PromptWindow(decision.keywords, simple_tokenizer(), 2)
+        self.assertEqual(window.build(), ('STM32.', 1, 2))
+        window = PromptWindow(decision.keywords, simple_tokenizer(), 16)
+        self.assertEqual(window.build()[0], 'STM32, GPIO, ANSWER.')
+        window.append('Mijn eigen zin.')
+        self.assertTrue(window.build()[0].endswith('Mijn eigen zin.'))
+        # Same priority before and after sending; selection alone can seed a fresh chat.
+        sent = dict(selection, state='sent')
+        self.assertEqual(wfl_result(payload(dict(ctx, text='', selection=sent))).keywords, ('STM32', 'GPIO'))
+        self.assertEqual(wfl_result(payload(dict(ctx, selection=selection)), 599).keywords, ('GPIO', 'ANSWER'))
+        self.assertEqual(wfl_result(payload(dict(ctx, selection=selection)), 0).keywords, ('GPIO', 'ANSWER'))
+        expired = dict(selection, text='password: fake-value', added_at=NOW - 600_001)
+        for absent in (None, expired):
+            self.assertEqual(wfl_result(payload(dict(ctx, selection=absent))).keywords, ('GPIO', 'ANSWER'))
+        for invalid in (dict(selection, added_at=NOW + 1), dict(selection, added_at=True),
+                        {'text': 'GPIO'}, dict(selection, text=42), dict(selection, state='unknown')):
+            self.assertEqual(wfl_result(payload(dict(ctx, selection=invalid))).reason, 'bad_payload')
+        for secret in (dict(ctx, selection=dict(selection, text='password: fake-value')),
+                       dict(ctx, text='password: fake-value', selection=selection)):
+            decision = wfl_result(payload(secret))
+            self.assertEqual((decision.reason, decision.keywords), ('secret', ()))
+        self.assertEqual(wfl_result(payload(dict(ctx, selection=selection, focused_at=NOW - 1001))).reason,
+                         'stale_snapshot')
 
     def test_single_fixed_get_http_errors_and_timeout(self):
         with patch('wfl_chat_source.subprocess.run') as run:

@@ -2421,8 +2421,8 @@ class App():
                 from chat_context import Pending
                 source = getattr(self, 'context_source', None)
                 if source is None:
-                    from wfl_chat_source import WFL_SOURCE
-                    source = WFL_SOURCE
+                    from wfl_chat_source import wfl_source
+                    source = wfl_source(settings.get('recognition.chat_context_selection_max_age_s'))
                 session.chat_pending = Pending(source)
                 session.chat_budget = settings.get('recognition.chat_context_tokens')
             else:
