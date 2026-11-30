@@ -10,8 +10,9 @@ from unittest.mock import patch
 import numpy as np
 from tokenizers import Tokenizer, models, pre_tokenizers
 
-from chat_context import (ENDPOINT, LOOKUP_S, Lookup, Pending, PromptWindow,
-                          capture, extract_keywords, get_snapshot, parse_snapshot)
+from chat_context import (LOOKUP_S, ContextInput, ContextSource, Lookup, Pending, PromptWindow,
+                          capture, extract_keywords)
+from wfl_chat_source import ENDPOINT, WFL_SOURCE, get_snapshot, parse_snapshot
 import coverage_ledger
 import settings
 from test_recovery import logic, worker
@@ -24,6 +25,11 @@ def payload(context):
     return json.dumps(dict(version=1, context=context)).encode()
 
 
+def wfl_result(body):
+    fixture = ContextSource('wfl_fixture', lambda _: parse_snapshot(body, NOW))
+    return capture(fixture, monotonic() + 1)
+
+
 def simple_tokenizer():
     tok = Tokenizer(models.WordLevel({'[UNK]': 0}, unk_token='[UNK]'))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -32,23 +38,22 @@ def simple_tokenizer():
 
 class ChatContextTests(TestCase):
     def test_focus_snapshot_contract_and_fail_closed(self):
-        self.assertEqual(set(parse_snapshot(FIXTURE.read_bytes(), NOW).keywords), {'GPIO', 'Elodie', 'kalibratie'})
-        self.assertEqual(parse_snapshot(payload(None), NOW).reason, 'no_focused_chat')
+        self.assertEqual(set(wfl_result(FIXTURE.read_bytes()).keywords), {'GPIO', 'Elodie', 'kalibratie'})
+        self.assertEqual(wfl_result(payload(None)).reason, 'no_focused_chat')
         ctx = dict(focused_at=NOW, updated_at=NOW, keywords=['GPIO', 'cuda', 'the', 'gpio'])
-        self.assertEqual(set(parse_snapshot(payload(ctx), NOW).keywords), {'GPIO', 'cuda'})
-        self.assertEqual(parse_snapshot(payload(dict(ctx, keywords=['password:', 'fake-value'])), NOW).reason,
-                         'secret')
+        self.assertEqual(set(wfl_result(payload(ctx)).keywords), {'GPIO', 'cuda'})
+        self.assertEqual(wfl_result(payload(dict(ctx, keywords=['password:', 'fake-value']))).reason, 'secret')
         for key in ('focused_at', 'updated_at'):
             for stamp in (NOW - 1001, NOW + 1):
-                self.assertEqual(parse_snapshot(payload({**ctx, key: stamp}), NOW).reason, 'stale_snapshot')
-            self.assertEqual(parse_snapshot(payload({**ctx, key: True}), NOW).reason, 'bad_payload')
+                self.assertEqual(wfl_result(payload({**ctx, key: stamp})).reason, 'stale_snapshot')
+            self.assertEqual(wfl_result(payload({**ctx, key: True})).reason, 'bad_payload')
         for malformed in (b'{', b'{"version":1,"version":1,"context":null}', b'[]',
                           b'{"version":true,"context":null}', payload(dict(ctx, text='GPIO')),
                           payload(dict(ctx, keywords=['GPIO'] * 33))):
-            self.assertEqual(parse_snapshot(malformed, NOW).reason, 'bad_payload')
+            self.assertEqual(wfl_result(malformed).reason, 'bad_payload')
 
     def test_single_fixed_get_http_errors_and_timeout(self):
-        with patch('chat_context.subprocess.run') as run:
+        with patch('wfl_chat_source.subprocess.run') as run:
             run.return_value = subprocess.CompletedProcess([], 0, FIXTURE.read_bytes() + b'200')
             self.assertEqual(get_snapshot(monotonic() + LOOKUP_S), FIXTURE.read_bytes())
             run.assert_called_once()
@@ -57,11 +62,11 @@ class ChatContextTests(TestCase):
             self.assertLessEqual(run.call_args.kwargs['timeout'], 0.05)
             for status in (b'302', b'404', b'500'):
                 run.return_value = subprocess.CompletedProcess([], 0, FIXTURE.read_bytes() + status)
-                self.assertEqual(capture(get_snapshot, monotonic() + LOOKUP_S).reason, 'source_unavailable')
+                self.assertEqual(capture(WFL_SOURCE, monotonic() + LOOKUP_S).reason, 'source_unavailable')
             run.side_effect = subprocess.TimeoutExpired('curl', LOOKUP_S)
-            self.assertEqual(capture(get_snapshot, monotonic() + LOOKUP_S).reason, 'timeout')
+            self.assertEqual(capture(WFL_SOURCE, monotonic() + LOOKUP_S).reason, 'timeout')
             run.side_effect = FileNotFoundError()
-            self.assertEqual(capture(get_snapshot, monotonic() + LOOKUP_S).reason, 'source_unavailable')
+            self.assertEqual(capture(WFL_SOURCE, monotonic() + LOOKUP_S).reason, 'source_unavailable')
 
     def test_pending_never_waits_for_reader_and_discards_deadline_breach(self):
         entered, release = Event(), Event()
@@ -69,15 +74,16 @@ class ChatContextTests(TestCase):
         def reader(*_):
             entered.set()
             release.wait(2)
-            return FIXTURE.read_bytes()
+            return ContextInput(text='GPIO')
 
+        source = ContextSource('screen_fixture', reader)
         with patch('chat_context.extract_keywords', wraps=extract_keywords) as extract:
             with patch('chat_context.LOOKUP_S', 10):
-                pending = Pending(reader)
+                pending = Pending(source)
                 self.assertTrue(entered.wait(1))
                 try:
                     self.assertEqual(pending.take().reason, 'first_chunk_before_lookup')
-                    self.assertEqual(Pending(reader).take().reason, 'lookup_busy')
+                    self.assertEqual(Pending(source).take().reason, 'lookup_busy')
                     with patch('chat_context.monotonic', return_value=pending.deadline + 1):
                         self.assertEqual(pending.take().reason, 'timeout')
                         # Complete the worker while its read is past the deadline.
@@ -89,6 +95,28 @@ class ChatContextTests(TestCase):
                     release.set()
             extract.assert_not_called()
             self.assertEqual(pending.take().reason, 'timeout')
+
+    def test_alternate_source_feeds_same_filter_and_whisper_window(self):
+        def from_screen(sample):
+            source = ContextSource('screen_fixture', lambda _: sample)
+            return capture(source, monotonic() + 1)
+
+        self.assertEqual(from_screen(None).reason, 'no_context')
+        self.assertEqual(from_screen(ContextInput(text='API key: fake\nGPIO', keywords=('GPIO',))).reason,
+                         'bad_payload')
+        self.assertEqual(from_screen(ContextInput(text='password: fictitious-value\nGPIO')).reason, 'secret')
+        seed = from_screen(ContextInput(text='De GPIO kalibratie. Opnieuw GPIO.'))
+        self.assertEqual(seed.source, 'screen_fixture')
+        self.assertEqual(seed.keywords.count('GPIO'), 1)
+        obj = worker(['Een normale zin.', 'Een andere zin.'])
+        obj.model.hf_tokenizer = simple_tokenizer()
+        self.assertTrue(obj.seed_chat_context(seed, 200))
+        with patch.dict(logic, diagnostic=coverage_ledger.diagnostic):
+            obj.transcribe_chunk(np.zeros(16000))
+            obj.transcribe_chunk(np.zeros(16000))
+        self.assertIn('GPIO', obj.calls[0]['initial_prompt'])
+        self.assertTrue(obj.calls[1]['initial_prompt'].endswith('Een normale zin.'))
+        self.assertEqual(obj.last_chat_prompt['source'], 'screen_fixture')
 
     def test_keywords_nl_en_and_whole_answer_secret_refusal(self):
         terms, reason = extract_keywords('''De scheidingswand van Élodie gebruikt GPIO en I2C.

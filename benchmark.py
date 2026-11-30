@@ -221,10 +221,9 @@ class Capture:
             self.excluded = True
 
     def focus(self, window_class):
-        from chat_context import APP_ID
         if not isinstance(window_class, str) or not window_class or is_password_window(window_class):
             self.excluded = True
-        if window_class == APP_ID:
+        if window_class == 'chrome-cgblkoehdlkipfpmndielbgnchanlhop-default':
             self.meta['pi_dash_app_seen'] = True  # app detection, not chat/session proof
 
     def vad(self, offset, size, timestamps, trailing, stop):

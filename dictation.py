@@ -833,6 +833,7 @@ class TranscriptionWorker:
         tokenizer = getattr(self.model, 'hf_tokenizer', None)
         if not self.context_chars or tokenizer is None:
             return False
+        self._chat_source = lookup.source
         self._chat_window = PromptWindow(lookup.keywords, tokenizer, budget)
         return True
 
@@ -842,15 +843,16 @@ class TranscriptionWorker:
         self.last_chat_prompt = None
         window = getattr(self, '_chat_window', None) if self.context_chars and not recovery else None
         if window is not None:
-            from chat_context import SOURCE, VERSION
+            from chat_context import VERSION
+            source = self._chat_source
             t_prompt = time.monotonic()
             try:
                 prompt, keywords, tokens = window.build()
-                self.last_chat_prompt = dict(source=SOURCE, version=VERSION, keywords=keywords,
+                self.last_chat_prompt = dict(source=source, version=VERSION, keywords=keywords,
                                              tokens=tokens, ms=round((time.monotonic() - t_prompt) * 1000, 3))
             except Exception:
                 self._chat_window = window = None
-                diagnostic('chat_context_prompt', source=SOURCE, version=VERSION, reason='tokenizer_error')
+                diagnostic('chat_context_prompt', source=source, version=VERSION, reason='tokenizer_error')
         def decode(initial_prompt):
             options = dict(beam_size=5, initial_prompt=initial_prompt,
                            vad_filter=self.vad_filter)
@@ -2133,8 +2135,9 @@ class App():
             self.last_paste_at = None
             self.held_texts = []
 
-    def __init__(self, args):
+    def __init__(self, args, *, context_source=None):
         self.args = args
+        self.context_source = context_source
         # active = recording and accepting stop; a stopped session may still be
         # transcribing, running its stop check or pasting corrections.
         self.active = False
@@ -2416,7 +2419,11 @@ class App():
         if settings is not None and settings.get('recognition.chat_context'):
             if self.args.context_chars:
                 from chat_context import Pending
-                session.chat_pending = Pending()
+                source = getattr(self, 'context_source', None)
+                if source is None:
+                    from wfl_chat_source import WFL_SOURCE
+                    source = WFL_SOURCE
+                session.chat_pending = Pending(source)
                 session.chat_budget = settings.get('recognition.chat_context_tokens')
             else:
                 session.chat_lookup = dict(reason='rolling_disabled')
@@ -2770,14 +2777,14 @@ class App():
             try:
                 chat_pending = getattr(session, 'chat_pending', None)
                 if chat_pending is not None:
-                    from chat_context import Lookup, SOURCE, VERSION
+                    from chat_context import VERSION
                     session.chat_pending = None  # never apply a late result on the second chunk
                     lookup = (chat_pending.take() if self.transcription_worker.language == start_language
-                              else Lookup('language_changed'))
+                              else chat_pending.skip('language_changed'))
                     reason = lookup.reason
                     if lookup.keywords and not self.transcription_worker.seed_chat_context(lookup, session.chat_budget):
                         reason = 'rolling_or_tokenizer_unavailable'
-                    session.chat_lookup = dict(source=SOURCE, version=VERSION, reason=reason,
+                    session.chat_lookup = dict(source=lookup.source, version=VERSION, reason=reason,
                                                keywords=len(lookup.keywords), ms=lookup.ms)
                     diagnostic('chat_context_lookup', **session.chat_lookup)
                 t0 = time.time()

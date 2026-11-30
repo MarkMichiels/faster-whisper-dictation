@@ -1,25 +1,20 @@
-"""Ephemeral ASR bias from the WFL focused-chat snapshot (no session lookup)."""
+"""Source-independent ephemeral context extraction and Whisper prompt window."""
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
-import json
+from dataclasses import dataclass, replace
+from enum import Enum
 import re
-import subprocess
 from threading import Lock, Thread
-from time import monotonic, time_ns
+from time import monotonic
 from typing import Callable
 
 from llm_log import filter_secrets
 
-APP_ID = 'chrome-cgblkoehdlkipfpmndielbgnchanlhop-default'
-SOURCE = 'wfl_focused_chat'
-ENDPOINT = 'http://127.0.0.1:18100/api/dictation/chat-context'
 LOOKUP_S = 0.05
-FRESH_MS = 1000
-MAX_BODY_BYTES = 192_000
 MAX_ANSWER_CHARS = 32_000
 MAX_TERMS = 32
+MAX_TERM_CHARS = 120
 MAX_TOKENS = 200
 VERSION = 1
 STOP = frozenset('''aan af al alles als altijd andere antwoord are been before beide bij but can could
@@ -73,87 +68,66 @@ def extract_keywords(answer: str, *, supplied: bool = False) -> tuple[tuple[str,
 
 
 @dataclass(frozen=True, repr=False)
+class ContextInput:
+    """Validated source observation. The common pipeline still filters its content."""
+    text: str | None = None
+    keywords: tuple[str, ...] | None = None
+
+
+class SourceIssue(Enum):
+    TIMEOUT = 'timeout'
+    UNAVAILABLE = 'source_unavailable'
+    STALE = 'stale_snapshot'
+    NO_FOCUSED_CHAT = 'no_focused_chat'
+    INVALID = 'bad_payload'
+
+
+class SourceFailure(Exception):
+    def __init__(self, issue: SourceIssue):
+        super().__init__(issue.value)
+        self.issue = issue
+
+
+@dataclass(frozen=True)
+class ContextSource:
+    """Static source name for telemetry and one bounded local read.
+
+    Source owns focus, permissions, freshness and its I/O deadline. Return one
+    representation, or None if no context is proven. Never return stale input.
+    """
+    name: str
+    read: Callable[[float], ContextInput | None]
+
+
+@dataclass(frozen=True, repr=False)
 class Lookup:
     reason: str
     keywords: tuple[str, ...] = ()
     ms: float = 0.0
+    source: str = 'unknown'
 
 
-class SourceFailure(Exception):
-    pass
-
-
-def get_snapshot(deadline: float) -> bytes:
-    """One fixed loopback GET. Ignore proxies and curlrc; never follow redirects."""
-    remaining = deadline - monotonic()
-    if remaining < 0.001:
-        raise subprocess.TimeoutExpired('wfl_get', LOOKUP_S)
-    response = subprocess.run(
-        ['curl', '-q', '--silent', '--noproxy', '*', '--proto', '=http',
-         '--max-time', f'{remaining:.6f}', '--max-filesize', str(MAX_BODY_BYTES),
-         '--write-out', '%{http_code}', ENDPOINT],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=remaining, check=False)
-    if response.returncode == 28:
-        raise subprocess.TimeoutExpired('wfl_get', LOOKUP_S)
-    if response.returncode or response.stdout[-3:] != b'200':
-        raise SourceFailure()
-    return response.stdout[:-3]
-
-
-Reader = Callable[[float], bytes]
-
-
-def _unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError('duplicate JSON key')
-    return obj
-
-
-def parse_snapshot(body: bytes, now_ms: int) -> Lookup:
-    if not body or len(body) > MAX_BODY_BYTES:
-        return Lookup('bad_payload')
-    try:
-        data = json.loads(body.decode('utf-8'), object_pairs_hook=_unique_object)
-    except (ValueError, RecursionError):
-        return Lookup('bad_payload')
-    if (not isinstance(data, dict) or set(data) != {'version', 'context'}
-            or type(data['version']) is not int or data['version'] != VERSION):
-        return Lookup('bad_payload')
-    ctx = data['context']
-    if ctx is None:
-        return Lookup('no_focused_chat')
-    if not isinstance(ctx, dict) or set(ctx) not in (
-            {'focused_at', 'updated_at', 'text'}, {'focused_at', 'updated_at', 'keywords'}):
-        return Lookup('bad_payload')
-    focus, update = ctx['focused_at'], ctx['updated_at']
-    if type(focus) is not int or type(update) is not int:
-        return Lookup('bad_payload')
-    if not 0 <= now_ms - focus <= FRESH_MS or not 0 <= now_ms - update <= FRESH_MS:
-        return Lookup('stale_snapshot')
-    if 'text' in ctx:
-        if not isinstance(ctx['text'], str):
-            return Lookup('bad_payload')
-        words, reason = extract_keywords(ctx['text'])
-    else:
-        terms = ctx['keywords']
-        if (not isinstance(terms, list) or len(terms) > MAX_TERMS
-                or any(not isinstance(term, str) or not 1 <= len(term) <= 120 for term in terms)):
-            return Lookup('bad_payload')
-        words, reason = extract_keywords(' '.join(terms), supplied=True)
-    return Lookup(reason, words)
-
-
-def capture(reader: Reader, deadline: float) -> Lookup:
-    try:
-        body = reader(deadline)
-    except subprocess.TimeoutExpired:
-        return Lookup('timeout')
-    except (SourceFailure, OSError):
-        return Lookup('source_unavailable')
+def capture(source: ContextSource, deadline: float) -> Lookup:
     if monotonic() >= deadline:
-        return Lookup('timeout')
-    return parse_snapshot(body, time_ns() // 1_000_000)
+        return Lookup('timeout', source=source.name)
+    try:
+        sample = source.read(deadline)
+    except SourceFailure as exc:
+        return Lookup(exc.issue.value, source=source.name)
+    if monotonic() >= deadline:
+        return Lookup('timeout', source=source.name)
+    if sample is None:
+        return Lookup('no_context', source=source.name)
+    if isinstance(sample, ContextInput):
+        if isinstance(sample.text, str) and sample.keywords is None:
+            words, reason = extract_keywords(sample.text)
+            return Lookup(reason, words, source=source.name)
+        terms = sample.keywords
+        if (sample.text is None and isinstance(terms, tuple) and len(terms) <= MAX_TERMS
+                and all(isinstance(term, str) and 1 <= len(term) <= MAX_TERM_CHARS for term in terms)):
+            words, reason = extract_keywords(' '.join(terms), supplied=True)
+            return Lookup(reason, words, source=source.name)
+    return Lookup('bad_payload', source=source.name)
 
 
 # Shared across sessions: a broken future provider cannot accumulate readers.
@@ -161,23 +135,24 @@ _IN_FLIGHT = Lock()
 
 
 class Pending:
-    def __init__(self, reader: Reader = get_snapshot):
+    def __init__(self, source: ContextSource):
         started = monotonic()
         self.deadline = started + LOOKUP_S
+        self.source = source.name
         self._result = None
         if not _IN_FLIGHT.acquire(blocking=False):
-            self._result = Lookup('lookup_busy')
+            self._result = self.skip('lookup_busy')
             return
 
         def run():
             try:
-                result = capture(reader, self.deadline)
+                result = capture(source, self.deadline)
             except Exception:
-                result = Lookup('lookup_error')  # no exception text from I/O or replies
+                result = self.skip('lookup_error')  # no exception text from I/O or replies
             try:
                 finished = monotonic()
-                self._result = (Lookup(result.reason, result.keywords, round((finished - started) * 1000, 3))
-                                if finished <= self.deadline else Lookup('timeout', ms=LOOKUP_S * 1000))
+                self._result = (replace(result, ms=round((finished - started) * 1000, 3))
+                                if finished <= self.deadline else self.skip('timeout', ms=LOOKUP_S * 1000))
             finally:
                 _IN_FLIGHT.release()
 
@@ -185,11 +160,14 @@ class Pending:
             Thread(target=run, daemon=True).start()
         except Exception:
             _IN_FLIGHT.release()
-            self._result = Lookup('lookup_error')
+            self._result = self.skip('lookup_error')
+
+    def skip(self, reason: str, *, ms: float = 0.0) -> Lookup:
+        return Lookup(reason, ms=ms, source=self.source)
 
     def take(self) -> Lookup:
         """One read at the first normal decode; never wait or apply a late result."""
-        return self._result or Lookup('timeout' if monotonic() >= self.deadline else 'first_chunk_before_lookup')
+        return self._result or self.skip('timeout' if monotonic() >= self.deadline else 'first_chunk_before_lookup')
 
 
 class PromptWindow:

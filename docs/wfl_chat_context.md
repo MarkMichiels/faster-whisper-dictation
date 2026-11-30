@@ -16,3 +16,7 @@ Return HTTP 200, UTF-8 `application/json`, `Cache-Control: no-store`, no redirec
 - One background request starts after the microphone starts, with a 50 ms monotonic acceptance deadline plus a transport deadline bounded to the remaining time. It uses the system `curl` with local-only options and a subprocess timeout. If `curl` is absent, recognition works as before. No Python dependencies are added. The endpoint remains off in dictation settings until the producer is ready.
 
 The fixture at `tests/fixtures/wfl_chat_context.json` and the tests in `tests/test_chat_context.py` exercise the consumer contract. They do not prove browser focus tracking on the producer side.
+
+## Consumer source interface
+
+`wfl_chat_source.py` alone knows the WFL transport, wire format, and freshness rules. Streaming `App(args, context_source=...)` can take another `chat_context.ContextSource(name, read)`; without one it uses WFL. `read(deadline)` must enforce the monotonic I/O deadline, prove permissions, focus and freshness for its own source, and return a `ContextInput` with either text or a tuple of terms, or `None` when it cannot prove context. `name` is a static identifier for metadata, never input data. The common pipeline applies the same secret check, extraction, token limit, and rolling prompt for every source. This does not ship a screen reader or grant screen access.
