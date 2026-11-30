@@ -79,6 +79,7 @@ class SourceIssue(Enum):
     UNAVAILABLE = 'source_unavailable'
     STALE = 'stale_snapshot'
     NO_FOCUSED_CHAT = 'no_focused_chat'
+    NOT_DASHBOARD = 'not_dashboard_surface'
     INVALID = 'bad_payload'
 
 

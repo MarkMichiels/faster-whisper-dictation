@@ -8,7 +8,10 @@ from time import monotonic, time_ns
 from chat_context import (ContextInput, ContextSource, MAX_TERMS, MAX_TERM_CHARS,
                           SourceFailure, SourceIssue)
 
-ENDPOINT = 'http://127.0.0.1:18100/api/dictation/chat-context'
+DASHBOARD_ORIGIN = 'http://127.0.0.1:18100'
+ENDPOINT = DASHBOARD_ORIGIN + '/api/dictation/chat-context'
+FOCUSED_CHAT_FIELDS = {'surface', 'active_origin', 'focused_at', 'updated_at'}
+FOCUSED_CHAT_SURFACES = ('pi_dash_app', 'chrome_tab')
 FRESH_MS = 1000
 MAX_BODY_BYTES = 192_000
 WIRE_VERSION = 1
@@ -57,8 +60,12 @@ def parse_snapshot(body: bytes, now_ms: int) -> ContextInput:
     if ctx is None:
         raise SourceFailure(SourceIssue.NO_FOCUSED_CHAT)
     if not isinstance(ctx, dict) or set(ctx) not in (
-            {'focused_at', 'updated_at', 'text'}, {'focused_at', 'updated_at', 'keywords'}):
+            FOCUSED_CHAT_FIELDS | {'text'}, FOCUSED_CHAT_FIELDS | {'keywords'}):
         raise SourceFailure(SourceIssue.INVALID)
+    # These are attestations from the same observation as focused_at: Chrome
+    # running at all, or merely having a dashboard tab open, does not qualify.
+    if ctx['surface'] not in FOCUSED_CHAT_SURFACES or ctx['active_origin'] != DASHBOARD_ORIGIN:
+        raise SourceFailure(SourceIssue.NOT_DASHBOARD)
     focus, update = ctx['focused_at'], ctx['updated_at']
     if type(focus) is not int or type(update) is not int:
         raise SourceFailure(SourceIssue.INVALID)

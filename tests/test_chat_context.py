@@ -12,7 +12,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 
 from chat_context import (LOOKUP_S, ContextInput, ContextSource, Lookup, Pending, PromptWindow,
                           capture, extract_keywords)
-from wfl_chat_source import ENDPOINT, WFL_SOURCE, get_snapshot, parse_snapshot
+from wfl_chat_source import DASHBOARD_ORIGIN, ENDPOINT, WFL_SOURCE, get_snapshot, parse_snapshot
 import coverage_ledger
 import settings
 from test_recovery import logic, worker
@@ -40,7 +40,8 @@ class ChatContextTests(TestCase):
     def test_focus_snapshot_contract_and_fail_closed(self):
         self.assertEqual(set(wfl_result(FIXTURE.read_bytes()).keywords), {'GPIO', 'Elodie', 'kalibratie'})
         self.assertEqual(wfl_result(payload(None)).reason, 'no_focused_chat')
-        ctx = dict(focused_at=NOW, updated_at=NOW, keywords=['GPIO', 'cuda', 'the', 'gpio'])
+        ctx = dict(surface='pi_dash_app', active_origin=DASHBOARD_ORIGIN,
+                   focused_at=NOW, updated_at=NOW, keywords=['GPIO', 'cuda', 'the', 'gpio'])
         self.assertEqual(set(wfl_result(payload(ctx)).keywords), {'GPIO', 'cuda'})
         self.assertEqual(wfl_result(payload(dict(ctx, keywords=['password:', 'fake-value']))).reason, 'secret')
         for key in ('focused_at', 'updated_at'):
@@ -51,6 +52,24 @@ class ChatContextTests(TestCase):
                           b'{"version":true,"context":null}', payload(dict(ctx, text='GPIO')),
                           payload(dict(ctx, keywords=['GPIO'] * 33))):
             self.assertEqual(wfl_result(malformed).reason, 'bad_payload')
+
+    def test_chrome_requires_attested_active_dashboard_tab_not_chrome_app_alone(self):
+        ctx = dict(surface='chrome_tab', active_origin=DASHBOARD_ORIGIN,
+                   focused_at=NOW, updated_at=NOW, text='GPIO')
+        for surface in ('chrome_tab', 'pi_dash_app'):
+            self.assertEqual(wfl_result(payload(dict(ctx, surface=surface))).keywords, ('GPIO',))
+        for origin in ('https://unrelated.example', DASHBOARD_ORIGIN + '.unrelated.example',
+                       DASHBOARD_ORIGIN + '/session/old', None):
+            decision = wfl_result(payload(dict(ctx, active_origin=origin)))
+            self.assertEqual((decision.reason, decision.keywords), ('not_dashboard_surface', ()))
+        for surface in ('google-chrome', 'chrome_window', 'unknown', None):
+            self.assertEqual(wfl_result(payload(dict(ctx, surface=surface))).reason, 'not_dashboard_surface')
+        for field in ('surface', 'active_origin'):
+            self.assertEqual(wfl_result(payload({k: v for k, v in ctx.items() if k != field})).reason,
+                             'bad_payload')
+        # If another tab is now active, the producer clears the observation.
+        self.assertEqual(wfl_result(payload(None)).reason, 'no_focused_chat')
+        self.assertEqual(wfl_result(payload(dict(ctx, focused_at=NOW - 1001))).reason, 'stale_snapshot')
 
     def test_single_fixed_get_http_errors_and_timeout(self):
         with patch('wfl_chat_source.subprocess.run') as run:
