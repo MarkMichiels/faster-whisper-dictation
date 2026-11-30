@@ -2423,7 +2423,8 @@ class App():
                 if source is None:
                     from wfl_chat_source import wfl_source
                     source = wfl_source(settings.get('recognition.chat_context_selection_max_age_s'))
-                session.chat_pending = Pending(source)
+                session.chat_pending = Pending(source, on_timeout=lambda ms: diagnostic(
+                    'chat_context_lookup_complete', reason='timeout', ms=ms))
                 session.chat_budget = settings.get('recognition.chat_context_tokens')
             else:
                 session.chat_lookup = dict(reason='rolling_disabled')

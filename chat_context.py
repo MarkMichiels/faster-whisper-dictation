@@ -11,7 +11,9 @@ from typing import Callable
 
 from llm_log import filter_secrets
 
-LOOKUP_S = 0.05
+# WFL can take hundreds of milliseconds before sending headers. The first
+# decode still samples once without waiting, regardless of this deadline.
+LOOKUP_S = 0.8
 MAX_ANSWER_CHARS = 32_000
 MAX_TERMS = 32
 MAX_TERM_CHARS = 120
@@ -150,9 +152,9 @@ _IN_FLIGHT = Lock()
 
 
 class Pending:
-    def __init__(self, source: ContextSource):
-        started = monotonic()
-        self.deadline = started + LOOKUP_S
+    def __init__(self, source: ContextSource, *, on_timeout: Callable[[float], None] | None = None):
+        self._started = monotonic()
+        self.deadline = self._started + LOOKUP_S
         self.source = source.name
         self._result = None
         if not _IN_FLIGHT.acquire(blocking=False):
@@ -166,8 +168,11 @@ class Pending:
                 result = self.skip('lookup_error')  # no exception text from I/O or replies
             try:
                 finished = monotonic()
-                self._result = (replace(result, ms=round((finished - started) * 1000, 3))
-                                if finished <= self.deadline else self.skip('timeout', ms=LOOKUP_S * 1000))
+                ms = self._elapsed_ms(finished)
+                self._result = (replace(result, ms=ms) if finished < self.deadline
+                                else self.skip('timeout', ms=ms))
+                if self._result.reason == 'timeout' and on_timeout is not None:
+                    on_timeout(ms)
             finally:
                 _IN_FLIGHT.release()
 
@@ -180,9 +185,17 @@ class Pending:
     def skip(self, reason: str, *, ms: float = 0.0) -> Lookup:
         return Lookup(reason, ms=ms, source=self.source)
 
+    def _elapsed_ms(self, now: float) -> float:
+        return round((now - self._started) * 1000, 3)
+
     def take(self) -> Lookup:
         """One read at the first normal decode; never wait or apply a late result."""
-        return self._result or self.skip('timeout' if monotonic() >= self.deadline else 'first_chunk_before_lookup')
+        result = self._result
+        if result is not None:
+            return result
+        now = monotonic()
+        reason = 'timeout' if now >= self.deadline else 'first_chunk_before_lookup'
+        return self.skip(reason, ms=self._elapsed_ms(now))
 
 
 class PromptWindow:

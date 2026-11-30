@@ -199,9 +199,10 @@ Notes:
 - Sound paths, `recognition.replacements_file` and the rewrite file paths may
   start with `~`.
 - `recognition.replacements_file`: see [Replacement list](#replacement-list).
-- `recognition.chat_context` is an opt-in streaming experiment. It makes one
-  50 ms loopback read of the [focused-chat snapshot](wfl_chat_context.md) after
-  audio starts. Leave it off until the dashboard serves that contract. It never
+- `recognition.chat_context` is an opt-in streaming experiment. It starts one
+  background loopback read of the [focused-chat snapshot](wfl_chat_context.md)
+  after audio starts, with an 800 ms deadline. The first decode never waits.
+  Leave it off until the dashboard serves that contract. It never
   guesses from the window title, Chrome app class, or recent sessions. Terms
   from a fresh add-to-chat selection get first use of the prompt budget, then
   terms from the latest reply. The selection expires after 600 seconds by

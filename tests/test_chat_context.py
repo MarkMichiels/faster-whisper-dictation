@@ -135,7 +135,7 @@ class ChatContextTests(TestCase):
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0][-1], ENDPOINT)
             self.assertGreater(run.call_args.kwargs['timeout'], 0)
-            self.assertLessEqual(run.call_args.kwargs['timeout'], 0.05)
+            self.assertLessEqual(run.call_args.kwargs['timeout'], LOOKUP_S)
             for status in (b'302', b'404', b'500'):
                 run.return_value = subprocess.CompletedProcess([], 0, FIXTURE.read_bytes() + status)
                 self.assertEqual(capture(WFL_SOURCE, monotonic() + LOOKUP_S).reason, 'source_unavailable')
@@ -153,9 +153,10 @@ class ChatContextTests(TestCase):
             return ContextInput(text='GPIO')
 
         source = ContextSource('screen_fixture', reader)
+        completions = []
         with patch('chat_context.extract_keywords', wraps=extract_keywords) as extract:
             with patch('chat_context.LOOKUP_S', 10):
-                pending = Pending(source)
+                pending = Pending(source, on_timeout=completions.append)
                 self.assertTrue(entered.wait(1))
                 try:
                     self.assertEqual(pending.take().reason, 'first_chunk_before_lookup')
@@ -170,7 +171,29 @@ class ChatContextTests(TestCase):
                 finally:
                     release.set()
             extract.assert_not_called()
-            self.assertEqual(pending.take().reason, 'timeout')
+            late = pending.take()
+            self.assertEqual((late.reason, late.keywords), ('timeout', ()))
+            self.assertEqual(late.ms, 11_000)
+            self.assertEqual(completions, [11_000])
+
+    def test_pending_accepts_a_200_ms_reply_and_reports_its_duration(self):
+        from chat_context import _IN_FLIGHT
+        now = 100.0
+
+        def reader(deadline):
+            nonlocal now
+            self.assertGreater(deadline, now + 0.2)
+            now += 0.2
+            return ContextInput(text='GPIO')
+
+        completions = []
+        with patch('chat_context.monotonic', side_effect=lambda: now):
+            pending = Pending(ContextSource('screen_fixture', reader), on_timeout=completions.append)
+            self.assertTrue(_IN_FLIGHT.acquire(timeout=1))
+            _IN_FLIGHT.release()
+        ready = pending.take()
+        self.assertEqual((ready.reason, ready.keywords, ready.ms), ('ready', ('GPIO',), 200))
+        self.assertEqual(completions, [])
 
     def test_alternate_source_feeds_same_filter_and_whisper_window(self):
         def from_screen(sample):
