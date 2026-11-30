@@ -36,17 +36,17 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Deliver the paste-ready result of the research session and end it",
 		promptGuidelines: [
 			"Always end a dictation research session with deliver_result, also when you found nothing (status no_result) or need the user to decide (status question).",
-			"deliver_result.text is pasted as is, in the form the task's <vorm> asks for (the body of a reply email, a composed text that fits the selection, or a short result); no preamble such as 'Here is', no source list or research report (those belong in the note).",
-			"For a reply email, put the greeting and the sign-off in deliver_result.greeting and deliver_result.closing and set email to true; text holds only the body.",
+			"deliver_result.text is pasted as is, in the form the task's <vorm> asks for (the body of an email, a composed text that fits the selection, or a short result); no preamble such as 'Here is', no source list or research report (those belong in the note).",
+			"For an email (a reply, or a new email to the person the dictation addresses), put the greeting and the sign-off in deliver_result.greeting and deliver_result.closing and set email to true; text holds only the body.",
 			"Research what the task needs (knowledge search, files, web) and write the note before deliver_result; do not deliver in the first step unless the task needs no facts.",
 			"Call deliver_result on its own, never in the same turn as other tool calls: only then does it end the session at once.",
 			"After calling deliver_result, do not emit another assistant response.",
 		],
 		parameters: Type.Object({
-			text: Type.String({ description: "Paste-ready result in the form <vorm> asks for; for a reply email only the body" }),
-			email: Type.Optional(Type.Boolean({ description: "true: text is the body of a reply to the selected email" })),
-			greeting: Type.Optional(Type.String({ description: "Reply email only: the greeting line, e.g. 'Beste Jan,'" })),
-			closing: Type.Optional(Type.String({ description: "Reply email only: the sign-off line, e.g. 'Vriendelijke groeten,'" })),
+			text: Type.String({ description: "Paste-ready result in the form <vorm> asks for; for an email only the body" }),
+			email: Type.Optional(Type.Boolean({ description: "true: text is the body of an email (reply or new email) on the user's behalf" })),
+			greeting: Type.Optional(Type.String({ description: "Email only: the greeting line, e.g. 'Beste Jan,'" })),
+			closing: Type.Optional(Type.String({ description: "Email only: the sign-off line, e.g. 'Vriendelijke groeten,'" })),
 			summary: Type.String({ description: "One line: what was done and where the note is" }),
 			status: StringEnum(["done", "no_result", "question"] as const, {
 				description: "done: text answers the task; no_result: nothing useful found; question: the user must decide",

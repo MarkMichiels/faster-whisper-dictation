@@ -34,7 +34,7 @@ of the task:
 
 | Selection | Pasted result |
 |---|---|
-| An email (headers, an address, a "... wrote:" line, a greeting or sign-off line), or any selection when the dictation names an email | The complete reply on your behalf, with the outcome of the research worked in. Composed like a rich rewrite: greeting, body, sign-off and `rewrite.signature`, only the body as limited Markdown |
+| An email (headers, an address, a "... wrote:" line, a greeting or sign-off line), or any selection when the dictation names an email | An email on your behalf, with the outcome of the research worked in: the reply, or a new email to the person the dictation addresses ("Dag Jan, ..." over a forwarded helpdesk mail). A forwarded mail does not decide the recipient. Composed like a rich rewrite: greeting, body, sign-off and `rewrite.signature`, only the body as limited Markdown |
 | Other text (a document, a chat) | A composed text that fits that place, in its kind, tone and length |
 | None | A short result, as before |
 
@@ -46,10 +46,13 @@ mode. A session may judge that the dictation is no reply after all
 (`email: false`); then only the body is pasted. Source lists and the account of
 the search stay in the note under `research.notes_dir`.
 
-The brief asks the session to research first: when the dictation asks to find
-or check something, or the text needs facts that are not in the selection, it
-must look them up (knowledge search, files, web) and write its note before it
-delivers; only a pure writing task may skip that.
+The brief asks the session to research first, also when the dictation does not
+say "look up": it lists what the text touches on (recipient and role, people,
+accounts and systems, earlier events and decisions, amounts and dates), looks
+those up (knowledge search, files, web), works in what the research confirms
+and the reader needs, and writes its note before it delivers. Research
+completes the dictated message; it never changes the user's question or
+position. Only a pure wording task may skip it.
 
 Only one session runs at a time. Starting another one while a session runs is
 refused with the status `failed: er loopt al een onderzoek`.

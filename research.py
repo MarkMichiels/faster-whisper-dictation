@@ -149,17 +149,25 @@ def result_form(dictation: str, context: Optional[str]) -> str:
 _FORM_HEAD = {'nl': 'Vorm van het resultaat (deliver_result.text): ', 'en': 'Form of the result (deliver_result.text): '}
 _FORM = {
     ('nl', FORM_MAIL): (
-        'mail. De selectie is een e-mail (of het dictaat vraagt er een). Het resultaat is het volledige antwoord '
-        'op die mail in naam van de gebruiker, klaar om te versturen: geen onderzoeksverslag. Doe eerst het '
-        'onderzoek dat het dictaat vraagt en verwerk de uitkomst in het antwoord (feiten, cijfers, conclusie, '
+        'mail. De selectie is een e-mail (of het dictaat vraagt er een). Het resultaat is een volledige mail in '
+        'naam van de gebruiker, klaar om te versturen: geen onderzoeksverslag en geen advies aan de gebruiker '
+        'zelf. Bepaal eerst aan wie de mail gericht is: richt het dictaat zich tot iemand anders dan de afzender '
+        'van de geselecteerde mail (bv. het begint met “Dag <naam>” of spreekt die persoon aan), dan is het een '
+        'nieuwe mail aan die persoon, met de geselecteerde mail als achtergrond; anders is het het antwoord op '
+        'de geselecteerde mail. Een doorgestuurde mail in de selectie bepaalt de ontvanger niet. Doe eerst het '
+        'onderzoek dat het dictaat vraagt en verwerk de uitkomst in de mail (feiten, cijfers, conclusie, '
         'zo nodig een korte verwijzing naar een document of bron die de lezer kan openen). Bronnenlijsten, '
         'zoekstappen en je eigen afwegingen horen in je notitie, niet in de mail. Het dictaat bepaalt wat de '
         'gebruiker wil zeggen, beslissen of vragen; het onderzoek levert de feiten. Verzin geen feiten en zeg of '
         'beloof niets namens de gebruiker wat hij niet gedicteerd heeft.'),
     ('en', FORM_MAIL): (
-        'email. The selection is an email (or the dictation asks for one). The result is the complete reply to '
-        'that email on the user\'s behalf, ready to send: not a research report. First do the research the '
-        'dictation asks for, then work its outcome into the reply (facts, figures, conclusion, if needed a short '
+        'email. The selection is an email (or the dictation asks for one). The result is a complete email on '
+        'the user\'s behalf, ready to send: not a research report and no advice to the user himself. First '
+        'decide who the email is for: if the dictation addresses someone other than the sender of the selected '
+        'email (e.g. it opens with “Hi <name>” or speaks to that person), it is a new email to that person, '
+        'with the selected email as background; otherwise it is the reply to the selected email. A forwarded '
+        'email in the selection does not decide the recipient. Then do the research the '
+        'dictation asks for, then work its outcome into the email (facts, figures, conclusion, if needed a short '
         'reference to a document or source the reader can open). Source lists, search steps and your own '
         'deliberations belong in your note, not in the email. The dictation decides what the user wants to say, '
         'decide or ask; the research supplies the facts. Invent no facts and say or promise nothing on the '
@@ -181,19 +189,19 @@ _FORM = {
 }
 _MAIL_FIELDS = {
     'nl': ('Velden van deliver_result bij een mail: "email" true; "greeting" de gedicteerde aanhef in dezelfde '
-           'woorden, anders "Beste <voornaam van de afzender>,", anders "%s"; "closing" de gedicteerde '
+           'woorden, anders "Beste <voornaam van de ontvanger>,", anders "%s"; "closing" de gedicteerde '
            'slotformule in dezelfde woorden (ook een bedankje), anders "%s"; "text" alleen de inhoud van de mail, '
            'zonder aanhef, groet, bedankje aan het einde of naam (die voegt de dienst zelf toe). Is het dictaat '
-           'duidelijk geen antwoord op de mail (bv. een samenvatting voor de gebruiker zelf), zet dan "email" '
+           'duidelijk geen mail (bv. een samenvatting voor de gebruiker zelf), zet dan "email" '
            'false en laat "greeting" en "closing" leeg.'),
     'en': ('Fields of deliver_result for an email: "email" true; "greeting" the dictated greeting, kept as close '
-           'as English allows, else "Dear <first name of the sender>,", else "%s"; "closing" the dictated '
+           'as English allows, else "Dear <first name of the recipient>,", else "%s"; "closing" the dictated '
            'sign-off (thanks included), kept as close as English allows, else "%s"; "text" only the content of '
            'the email, without greeting, sign-off, closing thanks or name (the service adds those). If the '
-           'dictation is clearly not a reply to the email (e.g. a summary for the user himself), set "email" '
+           'dictation is clearly not an email (e.g. a summary for the user himself), set "email" '
            'false and leave "greeting" and "closing" empty.'),
 }
-_REPLY_HEAD = {'nl': 'Bij het antwoord op de geselecteerde mail: ', 'en': 'When replying to the selected email: '}
+_REPLY_HEAD = {'nl': 'Als je de geselecteerde mail beantwoordt: ', 'en': 'When you reply to the selected email: '}
 _RESEARCH_SCOPE = {
     'nl': ('Uitkomsten van je eigen onderzoek mag je wel verwerken; bij een vraag in de mail die het dictaat niet '
            'beantwoordt en je onderzoek ook niet, laat je die weg.'),

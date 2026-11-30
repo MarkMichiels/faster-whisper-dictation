@@ -716,6 +716,11 @@ class ResultFormTests(unittest.TestCase):
         vorm = prompt.split('<vorm>')[1]
         self.assertIn('Vorm van het resultaat (deliver_result.text): mail.', vorm)
         self.assertIn('geen onderzoeksverslag', vorm)
+        self.assertIn('geen advies aan de gebruiker', vorm)
+        # A dictation addressed to someone else is a new mail to that person.
+        self.assertIn('nieuwe mail aan die persoon', vorm)
+        self.assertIn('Een doorgestuurde mail in de selectie bepaalt de ontvanger niet.', vorm)
+        self.assertIn('<voornaam van de ontvanger>', vorm)
         self.assertIn(rewrite.MAIL_REPLY_RULES_NL, vorm)
         self.assertIn(rewrite.prompt_rule('nl', 6), vorm)
         self.assertIn(rewrite.prompt_rule('nl', 7), vorm)
@@ -730,6 +735,8 @@ class ResultFormTests(unittest.TestCase):
         vorm = research.build_prompt('find out which pump ships first', MAIL, 'en').split('<vorm>')[1]
         self.assertIn('Form of the result (deliver_result.text): email.', vorm)
         self.assertIn('not a research report', vorm)
+        self.assertIn('a new email to that person', vorm)
+        self.assertIn('<first name of the recipient>', vorm)
         self.assertIn(rewrite.MAIL_REPLY_RULES_EN, vorm)
         self.assertIn(rewrite.prompt_rule('en', 7), vorm)
         self.assertIn('"Hello,"', vorm)
