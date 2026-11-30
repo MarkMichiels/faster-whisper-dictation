@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import coverage_ledger as coverage  # noqa: E402
 import research  # noqa: E402
+import rewrite  # noqa: E402
 import settings  # noqa: E402
 import status_box  # noqa: E402
 import wayland_io  # noqa: E402
@@ -660,6 +661,163 @@ class AppTests(unittest.TestCase):
         job.step = 'web_search'
         app._research_show(job)
         self.assertEqual([s[1] for s in sent], ['bash:rg', 'bash:rg', 'web_search'])
+
+    def finish_mail(self, app, **fields):
+        job = app._research_job
+        outcome = research.Outcome(status='done', text='Pomp B is **vrijdag** leverbaar.', session_id='s',
+                                   **fields)
+        with patch.object(__import__('time'), 'sleep', lambda s: None):
+            app._research_finished(job, outcome)
+        return job
+
+    def test_reply_to_selected_mail_is_composed_like_a_rich_rewrite(self):
+        logic, app, events, logged = self.app(focus='win-stop')
+        app.rewrite_config = types.SimpleNamespace(signature='Mark', style_file=None, terms_file=None)
+        self.run_session(app, logic)
+        prompt, _, _ = app.research_runner.started[0]
+        self.assertIn(rewrite.MAIL_REPLY_RULES_NL, prompt)       # the selection is a mail
+        self.assertEqual(app._research_job.form, research.FORM_MAIL)
+        job = self.finish_mail(app, email=True, greeting='Beste heer Blauwvingerhoed,', closing='Groeten,')
+        paste = [e for e in events if e[0] == 'paste']
+        self.assertEqual(paste[0][1], 'Beste heer Blauwvingerhoed,\n\nPomp B is vrijdag leverbaar.\n\nGroeten,\nMark')
+        self.assertEqual(paste[0][3], '<p>Beste heer Blauwvingerhoed,</p><p>Pomp B is <strong>vrijdag</strong> '
+                                      'leverbaar.</p><p>Groeten,<br>Mark</p>')
+        self.assertEqual(job.phase, 'done')
+
+    def test_reply_without_email_flag_pastes_the_body_only(self):
+        logic, app, events, logged = self.app(focus='win-stop')
+        self.run_session(app, logic)
+        self.finish_mail(app, email=False, greeting='Beste,', closing='Groeten,')
+        paste = [e for e in events if e[0] == 'paste']
+        self.assertEqual(paste[0][1], 'Pomp B is vrijdag leverbaar.')
+
+
+MAIL = 'Van: jan@voorbeeld.be\nBeste Mark,\nKan je nagaan welke pomp het snelst leverbaar is?\nGroeten,\nJan'
+CHAT = 'Wie weet nog welke pomp we vorig jaar kozen?'
+
+
+class ResultFormTests(unittest.TestCase):
+    """The pasted result is the text that belongs there, not a research report."""
+
+    def cfg(self, **kw):
+        return rewrite.RewriteConfig(endpoint='https://x', model='m', **kw)
+
+    def test_form_follows_the_selection(self):
+        self.assertEqual(research.result_form('zoek uit welke pomp', MAIL), research.FORM_MAIL)
+        self.assertEqual(research.result_form('zoek uit welke pomp', CHAT), research.FORM_TEXT)
+        self.assertEqual(research.result_form('zoek uit welke pomp', None), research.FORM_SHORT)
+        self.assertEqual(research.result_form('zoek uit welke pomp', '  \n'), research.FORM_SHORT)
+        # Same gate as rewrite mode: a dictation that names a mail makes a reply.
+        self.assertEqual(research.result_form('maak een mail over de pomp', CHAT), research.FORM_MAIL)
+        self.assertEqual(research.result_form('maak een mail over de pomp', None), research.FORM_SHORT)
+
+    def test_mail_selection_asks_for_a_reply_in_dutch(self):
+        prompt = research.build_prompt('zoek uit welke pomp het snelst komt', MAIL, 'nl')
+        vorm = prompt.split('<vorm>')[1]
+        self.assertIn('Vorm van het resultaat (deliver_result.text): mail.', vorm)
+        self.assertIn('geen onderzoeksverslag', vorm)
+        self.assertIn(rewrite.MAIL_REPLY_RULES_NL, vorm)
+        self.assertIn(rewrite.prompt_rule('nl', 6), vorm)
+        self.assertIn(rewrite.prompt_rule('nl', 7), vorm)
+        self.assertIn('"Beste,"', vorm)
+        self.assertIn('"Vriendelijke groeten,"', vorm)
+        self.assertIn(rewrite.RICH_MARKDOWN_RULE, vorm)
+        self.assertNotIn(rewrite.MAIL_REPLY_RULES_EN, vorm)
+        self.assertNotIn('‘kern’', vorm)       # rewrite-only planning fields stay out
+        self.assertTrue(prompt.index('</selectie>') < prompt.index('<vorm>'))
+
+    def test_mail_selection_asks_for_a_reply_in_english(self):
+        vorm = research.build_prompt('find out which pump ships first', MAIL, 'en').split('<vorm>')[1]
+        self.assertIn('Form of the result (deliver_result.text): email.', vorm)
+        self.assertIn('not a research report', vorm)
+        self.assertIn(rewrite.MAIL_REPLY_RULES_EN, vorm)
+        self.assertIn(rewrite.prompt_rule('en', 7), vorm)
+        self.assertIn('"Hello,"', vorm)
+        self.assertIn('"Best regards,"', vorm)
+        self.assertNotIn(rewrite.MAIL_REPLY_RULES_NL, vorm)
+        self.assertNotIn('Belgisch', vorm)
+
+    def test_other_selection_asks_for_a_composed_text(self):
+        for language, head, report in (('nl', 'samengestelde tekst', 'Geen onderzoeksverslag'),
+                                       ('en', 'composed text', 'No research report')):
+            with self.subTest(language=language):
+                vorm = research.build_prompt('zoek uit welke pomp', CHAT, language).split('<vorm>')[1]
+                self.assertIn(head, vorm)
+                self.assertIn(report, vorm)
+                self.assertIn(rewrite.prompt_rule(language, 6), vorm)
+                self.assertNotIn(rewrite.MAIL_REPLY_RULES_NL, vorm)
+                self.assertNotIn(rewrite.MAIL_REPLY_RULES_EN, vorm)
+                self.assertNotIn('"email" true', vorm)
+
+    def test_no_selection_stays_short(self):
+        for language, head in (('nl', 'kort resultaat'), ('en', 'a short result')):
+            with self.subTest(language=language):
+                prompt = research.build_prompt('zoek uit welke pomp', None, language)
+                self.assertNotIn('<selectie>', prompt)
+                vorm = prompt.split('<vorm>')[1]
+                self.assertIn(head, vorm)
+                self.assertNotIn(rewrite.prompt_rule(language, 6), vorm)
+                self.assertNotIn(rewrite.RICH_MARKDOWN_RULE, vorm)
+
+    def test_terms_and_preferences_come_along(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        terms, style = os.path.join(tmp, 'terms.txt'), os.path.join(tmp, 'style.md')
+        Path(terms).write_text('Zeppelinpomp\n')
+        Path(style).write_text('Schrijf kort.\n')
+        cfg = self.cfg(terms_file=terms, style_file=style)
+        prompt = research.build_prompt('zoek uit', MAIL, 'nl', cfg)
+        self.assertIn('Schrijf deze termen exact zo:\nZeppelinpomp', prompt)
+        self.assertIn('Voorkeuren van de gebruiker:\nSchrijf kort.', prompt)
+        self.assertNotIn('Zeppelinpomp', research.build_prompt('zoek uit', None, 'nl', cfg))
+
+    def test_render_reply(self):
+        outcome = research.Outcome(status='done', text='Pomp **B** komt vrijdag.', email=True,
+                                   greeting='', closing='')
+        plain, html = research.render_result(outcome, research.FORM_MAIL, 'nl', 'Mark', 'dictaat')
+        self.assertEqual(plain, 'Beste,\n\nPomp B komt vrijdag.\n\nVriendelijke groeten,\nMark')
+        self.assertEqual(html, '<p>Beste,</p><p>Pomp <strong>B</strong> komt vrijdag.</p>'
+                               '<p>Vriendelijke groeten,<br>Mark</p>')
+        plain, _ = research.render_result(outcome, research.FORM_MAIL, 'en', '', 'dictation')
+        self.assertEqual(plain, 'Hello,\n\nPomp B komt vrijdag.\n\nBest regards,')
+
+    def test_render_other_results_as_text(self):
+        mail_fields = dict(email=True, greeting='Beste Jan,', closing='Groeten,')
+        for form, status in ((research.FORM_TEXT, 'done'), (research.FORM_SHORT, 'done'),
+                             (research.FORM_MAIL, 'question')):
+            with self.subTest(form=form, status=status):
+                outcome = research.Outcome(status=status, text='Pomp **B**.', **mail_fields)
+                self.assertEqual(research.render_result(outcome, form, 'nl', 'Mark'),
+                                 ('Pomp B.', '<p>Pomp <strong>B</strong>.</p>'))
+        heading = research.Outcome(status='done', text='# Kop\n\nTekst', email=True)
+        self.assertEqual(research.render_result(heading, research.FORM_MAIL, 'nl'), ('# Kop\n\nTekst', None))
+
+    def test_deliver_result_mail_fields_are_read(self):
+        cfg = research.ResearchConfig(pi_bin='/bin/true', model='anthropic/x', thinking='low', cwd='/tmp',
+                                      notes_dir='/tmp/n', timeout_s=1)
+        run = research.Run(cfg, 'p')
+        run.handle({'type': 'tool_execution_start', 'toolCallId': 'r', 'toolName': 'deliver_result',
+                    'args': {'text': 'body', 'summary': 's', 'status': 'done', 'email': True,
+                             'greeting': 'Beste Jan,', 'closing': 'Groeten,'}})
+        with patch.object(threading, 'Thread'):
+            run.handle({'type': 'tool_execution_end', 'toolCallId': 'r', 'toolName': 'deliver_result',
+                        'isError': False})
+        outcome = run._outcome(0)
+        self.assertEqual((outcome.email, outcome.greeting, outcome.closing), (True, 'Beste Jan,', 'Groeten,'))
+        run.result = {'text': 'body', 'status': 'done', 'email': 'yes', 'greeting': 3}
+        outcome = run._outcome(0)
+        self.assertEqual((outcome.email, outcome.greeting, outcome.closing), (None, None, None))
+
+    def test_brief_asks_for_research_and_the_form(self):
+        brief = Path(research.BRIEF).read_text()
+        self.assertIn('`<vorm>`', brief)
+        self.assertIn('## Research first', brief)
+        self.assertIn('do not deliver in your first step', brief)
+        self.assertIn('never in the pasted text', brief)
+        self.assertNotIn('short and ready to paste', brief)
+        extension = Path(research.EXTENSION).read_text()
+        for field in ('email: Type.Optional', 'greeting: Type.Optional', 'closing: Type.Optional'):
+            self.assertIn(field, extension)
 
 
 @unittest.skipIf(NODE is None, 'node not available')

@@ -512,6 +512,50 @@ class PrivacyTests(RewriteTestCase):
         self.assertEqual(rewrite.system_prompt('nl', config(), 155), rewrite.PROMPT_NL)
 
 
+class PromptPinTests(unittest.TestCase):
+    """Research mode reuses parts of the rewrite prompt; the prompt the
+    rewrite sends stays byte-for-byte the one of commit daf1cea."""
+    PINS = {
+        'PROMPT_NL': '861cfdabe7913654d3e82cd975cbc7dd184c8fa17165fc98a56e02510813ca50',
+        'PROMPT_EN': 'fd5b29c3370f01f162873d84583c16653972f0fdf0600fd79edade14398f3aee',
+        '_MAIL_REPLY_NL': '5f89dd20eb1ed58144ed614519e8c3734f53ac5d1fa5cfad66dec06b86cbb45c',
+        '_MAIL_REPLY_EN': 'cde59722b7612b7e87410cc661f456b4f9c3a6a5ed92616b8ab54b6e55fbe7d1',
+    }
+    SYSTEM = {
+        ('nl', False): '585329a3dda4cf7123ab1df5f0e2b685da16298d4d44a7e6a576142db9e31e9e',
+        ('nl', True): '2625b61cc4ca9574dc2cbfad4bd4269fc8c613fe2804d3b476d50bcdb136777c',
+        ('en', False): 'a42bc9b6085b2099307a9b2b1bce8b47571f59a810f828c453aac3b1f02f03e5',
+        ('en', True): '79df1178b0f06ce7733eedcfe6a79f65be7ae87580bbfb01c2ed01ff4860d400',
+    }
+
+    @staticmethod
+    def digest(text):
+        return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    def test_constants_unchanged(self):
+        for name, pin in self.PINS.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.digest(getattr(rewrite, name)), pin)
+
+    def test_system_prompt_with_email_context_unchanged(self):
+        context = 'Van: jan@x.be\nBeste Mark,\nKan je donderdag?'
+        for (language, rich), pin in self.SYSTEM.items():
+            with self.subTest(language=language, rich=rich):
+                messages, _ = rewrite.build_messages('ja dus', language, context, config(), rich)
+                self.assertEqual(self.digest(messages[0]['content']), pin)
+
+    def test_shared_parts_are_parts_of_the_prompt(self):
+        self.assertIn(rewrite.MAIL_REPLY_RULES_NL, rewrite._MAIL_REPLY_NL)
+        self.assertIn(rewrite.MAIL_REPLY_RULES_EN, rewrite._MAIL_REPLY_EN)
+        for language, prompt in (('nl', rewrite.PROMPT_NL), ('en', rewrite.PROMPT_EN)):
+            for number in (6, 7):
+                self.assertIn('%d. %s' % (number, rewrite.prompt_rule(language, number)), prompt)
+        self.assertTrue(rewrite.prompt_rule('nl', 6).startswith('Toon:'))
+        self.assertTrue(rewrite.prompt_rule('en', 7).startswith('Clear, professional English.'))
+        rich = rewrite.system_prompt('nl', config(), 10, rich=True)
+        self.assertIn(rewrite.RICH_MARKDOWN_RULE, rich)
+
+
 def mail_answer(fields, finish='stop'):
     return {'choices': [{'message': {'content': json.dumps(fields)}, 'finish_reason': finish}],
             'usage': {'prompt_tokens': 700, 'completion_tokens': 60, 'cost': 0.0003},

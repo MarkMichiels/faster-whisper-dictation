@@ -38,6 +38,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+import rich_text
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXTENSION = os.path.join(HERE, 'research_ext', 'research.ts')
 BRIEF = os.path.join(HERE, 'research_ext', 'session_brief.md')
@@ -124,14 +126,142 @@ def load_config(loaded: Any) -> tuple[Optional[ResearchConfig], str]:
         return None, 'error_' + type(exc).__name__
 
 
-def build_prompt(dictation: str, context: Optional[str], language: Optional[str]) -> str:
-    """The task as sent on stdin (never on the command line, where ps shows it)."""
+# What the pasted result must be. The research itself goes into the
+# session's note; the pasted text is what belongs where the user pastes.
+FORM_MAIL, FORM_TEXT, FORM_SHORT = 'mail', 'text', 'short'
+
+
+def result_form(dictation: str, context: Optional[str]) -> str:
+    """'mail' when the selection is an email (or the dictation names one and
+    there is a selection): the result is a reply. 'text' for another
+    selection: a composed text that fits it. 'short' without a selection.
+
+    Same gate as rewrite mode (rewrite.email_block), so a reply is never
+    built where the rewrite would refuse an email."""
+    import rewrite  # local: research.py --check runs without numpy
+    if not (context and context.strip()):
+        return FORM_SHORT
+    if rewrite.email_block(dictation or '', context) is None:
+        return FORM_MAIL
+    return FORM_TEXT
+
+
+_FORM_HEAD = {'nl': 'Vorm van het resultaat (deliver_result.text): ', 'en': 'Form of the result (deliver_result.text): '}
+_FORM = {
+    ('nl', FORM_MAIL): (
+        'mail. De selectie is een e-mail (of het dictaat vraagt er een). Het resultaat is het volledige antwoord '
+        'op die mail in naam van de gebruiker, klaar om te versturen: geen onderzoeksverslag. Doe eerst het '
+        'onderzoek dat het dictaat vraagt en verwerk de uitkomst in het antwoord (feiten, cijfers, conclusie, '
+        'zo nodig een korte verwijzing naar een document of bron die de lezer kan openen). Bronnenlijsten, '
+        'zoekstappen en je eigen afwegingen horen in je notitie, niet in de mail. Het dictaat bepaalt wat de '
+        'gebruiker wil zeggen, beslissen of vragen; het onderzoek levert de feiten. Verzin geen feiten en zeg of '
+        'beloof niets namens de gebruiker wat hij niet gedicteerd heeft.'),
+    ('en', FORM_MAIL): (
+        'email. The selection is an email (or the dictation asks for one). The result is the complete reply to '
+        'that email on the user\'s behalf, ready to send: not a research report. First do the research the '
+        'dictation asks for, then work its outcome into the reply (facts, figures, conclusion, if needed a short '
+        'reference to a document or source the reader can open). Source lists, search steps and your own '
+        'deliberations belong in your note, not in the email. The dictation decides what the user wants to say, '
+        'decide or ask; the research supplies the facts. Invent no facts and say or promise nothing on the '
+        'user\'s behalf that he did not dictate.'),
+    ('nl', FORM_TEXT): (
+        'samengestelde tekst. De selectie is geen e-mail (bv. een document, notitie of chat). Het resultaat is '
+        'de tekst die op die plek hoort, gebouwd uit het dictaat, de selectie en de uitkomst van je onderzoek, '
+        'in dezelfde soort tekst, toon en lengte als de selectie vraagt (een chatbericht blijft kort, een '
+        'documentpassage blijft een documentpassage). Geen onderzoeksverslag, geen bronnenlijst, geen uitleg '
+        'over hoe je zocht: die horen in je notitie. Geen aanhef of groet tenzij het dictaat erom vraagt.'),
+    ('en', FORM_TEXT): (
+        'composed text. The selection is not an email (e.g. a document, a note or a chat). The result is the '
+        'text that belongs in that place, built from the dictation, the selection and the outcome of your '
+        'research, in the kind of text, tone and length the selection calls for (a chat message stays short, a '
+        'document passage stays a document passage). No research report, no source list, no account of how '
+        'you searched: those belong in your note. No greeting or sign-off unless the dictation asks for one.'),
+    ('nl', FORM_SHORT): 'kort resultaat, klaar om te plakken, in de taal van het dictaat.',
+    ('en', FORM_SHORT): 'a short result, ready to paste, in the language of the dictation.',
+}
+_MAIL_FIELDS = {
+    'nl': ('Velden van deliver_result bij een mail: "email" true; "greeting" de gedicteerde aanhef in dezelfde '
+           'woorden, anders "Beste <voornaam van de afzender>,", anders "%s"; "closing" de gedicteerde '
+           'slotformule in dezelfde woorden (ook een bedankje), anders "%s"; "text" alleen de inhoud van de mail, '
+           'zonder aanhef, groet, bedankje aan het einde of naam (die voegt de dienst zelf toe). Is het dictaat '
+           'duidelijk geen antwoord op de mail (bv. een samenvatting voor de gebruiker zelf), zet dan "email" '
+           'false en laat "greeting" en "closing" leeg.'),
+    'en': ('Fields of deliver_result for an email: "email" true; "greeting" the dictated greeting, kept as close '
+           'as English allows, else "Dear <first name of the sender>,", else "%s"; "closing" the dictated '
+           'sign-off (thanks included), kept as close as English allows, else "%s"; "text" only the content of '
+           'the email, without greeting, sign-off, closing thanks or name (the service adds those). If the '
+           'dictation is clearly not a reply to the email (e.g. a summary for the user himself), set "email" '
+           'false and leave "greeting" and "closing" empty.'),
+}
+_REPLY_HEAD = {'nl': 'Bij het antwoord op de geselecteerde mail: ', 'en': 'When replying to the selected email: '}
+_RESEARCH_SCOPE = {
+    'nl': ('Uitkomsten van je eigen onderzoek mag je wel verwerken; bij een vraag in de mail die het dictaat niet '
+           'beantwoordt en je onderzoek ook niet, laat je die weg.'),
+    'en': ('You may work in the outcome of your own research; a question in the email that neither the dictation '
+           'nor your research answers is left out.'),
+}
+_TONE_HEAD = {'nl': 'Zoals in de herschrijfmodus:', 'en': 'As in rewrite mode:'}
+
+
+def _form_block(form: str, language: Optional[str], rewrite_config: Any) -> str:
+    """Instructions for the pasted result, in the output language. Reuses the
+    rewrite mode's mail guidance, tone and language rules, rich Markdown rule
+    and the user's terms and preferences instead of restating them."""
+    import rewrite
+    lang = 'en' if language == 'en' else 'nl'
+    lines = [_FORM_HEAD[lang] + _FORM[(lang, form)]]
+    if form == FORM_SHORT:
+        return '\n\n'.join(lines)
+    lines.append('\n- '.join((_TONE_HEAD[lang], rewrite.prompt_rule(lang, 6), rewrite.prompt_rule(lang, 7))))
+    if form == FORM_MAIL:
+        rules = rewrite.MAIL_REPLY_RULES_EN if lang == 'en' else rewrite.MAIL_REPLY_RULES_NL
+        lines.append(_REPLY_HEAD[lang] + rules + ' ' + _RESEARCH_SCOPE[lang])
+        lines.append(_MAIL_FIELDS[lang] % (rewrite.DEFAULT_GREETING[lang], rewrite.DEFAULT_CLOSING[lang]))
+    lines.append(rewrite.RICH_MARKDOWN_RULE)
+    lines.extend(rewrite.user_blocks(lang, rewrite_config))
+    return '\n\n'.join(lines)
+
+
+def build_prompt(dictation: str, context: Optional[str], language: Optional[str],
+                 rewrite_config: Any = None) -> str:
+    """The task as sent on stdin (never on the command line, where ps shows it).
+
+    rewrite_config (rewrite.RewriteConfig or None) supplies the user's terms
+    and preferences files; the form of the result follows result_form()."""
+    form = result_form(dictation, context)
     parts = ['<opdracht>\n%s\n</opdracht>' % dictation.strip()]
     if context:
         parts.append('<selectie>\n%s\n</selectie>' % context.strip())
     if language:
         parts.append('Taal van het dictaat: %s' % language)
+    parts.append('<vorm>\n%s\n</vorm>' % _form_block(form, language, rewrite_config))
     return '\n\n'.join(parts) + '\n'
+
+
+def render_result(outcome: 'Outcome', form: str, language: Optional[str], signature: str = '',
+                  raw: str = '') -> tuple[str, Optional[str]]:
+    """(plain text, html or None) to paste for a delivered result.
+
+    A reply (form 'mail', status done, email true) is composed exactly like a
+    rich rewrite: greeting, body, closing and the configured signature, with
+    only the body rendered from Markdown. Anything else is the text rendered
+    as limited Markdown. Rendering that fails leaves the plain text, no html."""
+    import rewrite
+    text = outcome.text or ''
+    if form == FORM_MAIL and outcome.status == 'done' and outcome.email is True:
+        field = 'text' if language == 'en' else 'tekst'
+        flag, greeting, body, closing = rewrite.answer_fields(field)
+        answer = {flag: True, greeting: outcome.greeting or '', body: text, closing: outcome.closing or ''}
+        try:
+            out, html, _, _ = rewrite.compose_rich(answer, field, signature, raw)
+            return out, html
+        except Exception:  # noqa: BLE001 - fall back to the body as delivered
+            pass
+    try:
+        return rich_text.render(text)
+    except Exception:  # noqa: BLE001
+        return text, None
+
 
 
 ARGV_MESSAGE = ('Carry out the task in <opdracht> above (with <selectie> as context, if present), following '
@@ -190,6 +320,9 @@ class Outcome:
     reason: Optional[str] = None     # code only
     text: Optional[str] = None       # deliver_result.text
     summary: Optional[str] = None
+    email: Optional[bool] = None     # deliver_result.email (reply form only)
+    greeting: Optional[str] = None
+    closing: Optional[str] = None
     session_id: Optional[str] = None
     session_file: Optional[str] = None
     seconds: float = 0.0
@@ -447,6 +580,10 @@ class Run:
             out.status = status if status in FINAL_STATUSES else 'done'
             out.text = result.get('text') if isinstance(result.get('text'), str) else None
             out.summary = result.get('summary') if isinstance(result.get('summary'), str) else None
+            out.email = result.get('email') if isinstance(result.get('email'), bool) else None
+            for key in ('greeting', 'closing'):
+                value = result.get(key)
+                setattr(out, key, value if isinstance(value, str) else None)
             if out.status == 'done' and not (out.text and out.text.strip()):
                 out.status, out.reason = 'no_result', 'empty_text'
         elif self._ended:

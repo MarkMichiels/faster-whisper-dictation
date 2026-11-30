@@ -6,8 +6,10 @@ Research mode turns one short dictation into a task for an autonomous
 Pi coding-agent session (`pi`, package
 `@earendil-works/pi-coding-agent`). The session looks the
 subject up (files under its working directory, the local knowledge search its
-`AGENTS.md` describes, the web) and hands back one short, paste-ready result.
-That result replaces the selection, like an AI rewrite. It is **off unless
+`AGENTS.md` describes, the web) and hands back the text that belongs where you
+paste: a reply when you selected an email, a composed text for another
+selection, a short result without one. The research itself goes into the
+session's note, not into the pasted text. It is **off unless
 configured** (`research.enabled: false`); ordinary dictation and rewrite mode do
 not change.
 
@@ -23,6 +25,31 @@ not change.
    meanwhile; a session never blocks the dictation chain.
 5. When it ends, the result is pasted into the window that was focused when you
    started, or put on the clipboard (see below).
+
+### What the result is
+
+The service decides the form from the selection, with the same email gate as
+rewrite mode (`rewrite.email_block`), and tells the session in a `<vorm>` block
+of the task:
+
+| Selection | Pasted result |
+|---|---|
+| An email (headers, an address, a "... wrote:" line, a greeting or sign-off line), or any selection when the dictation names an email | The complete reply on your behalf, with the outcome of the research worked in. Composed like a rich rewrite: greeting, body, sign-off and `rewrite.signature`, only the body as limited Markdown |
+| Other text (a document, a chat) | A composed text that fits that place, in its kind, tone and length |
+| None | A short result, as before |
+
+The reply and the composed text reuse the rewrite mode's tone and language
+rules, its reply guidance for a selected email, its Markdown rule and
+the files `rewrite.terms_file` and `rewrite.style_file`. Writing language:
+Dutch (Belgian standard) by default, English with Left Shift, as in rewrite
+mode. A session may judge that the dictation is no reply after all
+(`email: false`); then only the body is pasted. Source lists and the account of
+the search stay in the note under `research.notes_dir`.
+
+The brief asks the session to research first: when the dictation asks to find
+or check something, or the text needs facts that are not in the selection, it
+must look them up (knowledge search, files, web) and write its note before it
+delivers; only a pure writing task may skip that.
 
 Only one session runs at a time. Starting another one while a session runs is
 refused with the status `failed: er loopt al een onderzoek`.
@@ -70,7 +97,7 @@ session file stays the full record.
 
 The only way a result reaches your text field is the extension tool
 `deliver_result` (`text`, `summary`, `status` `done` | `no_result` |
-`question`). Free prose from the model is never pasted. A session that ends
+`question`; for a reply also `email`, `greeting` and `closing`). Free prose from the model is never pasted. A session that ends
 without `deliver_result` reports `geen resultaat afgeleverd`.
 
 Pi's print mode exits when its event loop is empty. Another loaded extension can
@@ -182,7 +209,7 @@ seconds. Processes are never matched by name.
 The journal (`journalctl --user -u spraakherkenning`) gets codes and counts
 only, never dictated, selected or result text: `research_started`,
 `research_tool_blocked` (tool and rule), `research_cancel`,
-`research_finished` (status, reason, delivered, steps, seconds, blocked
+`research_finished` (status, reason, delivered, form, email, steps, seconds, blocked
 tools, Pi session id, cost, return code), `research_no_exit_after_result`.
 
 With the [LLM log](llm_log.md) enabled, a session adds one `llm_content` row

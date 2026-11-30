@@ -2867,7 +2867,8 @@ class App():
             paste_wid=session.paste_wid or session.target_wid,
             context=session.context,   # session.context is wiped when the session ends
             context_secret=bool(getattr(session, 'context_secret', False)),
-            language=language, raw=raw, run=None, shown=None, writes=None)
+            language=language, raw=raw, run=None, shown=None, writes=None,
+            form=research.result_form(raw, session.context))
         self._research_job = job
         runner = getattr(self, 'research_runner', None)
 
@@ -2878,7 +2879,8 @@ class App():
             self._research_finished(job, outcome)
 
         try:
-            run = runner.start(research.build_prompt(raw, job.context, language), on_progress, on_finish) \
+            prompt = research.build_prompt(raw, job.context, language, getattr(self, 'rewrite_config', None))
+            run = runner.start(prompt, on_progress, on_finish) \
                 if runner is not None else None
         except Exception as exc:
             diagnostic('research_start_failed', error=type(exc).__name__)
@@ -2937,16 +2939,20 @@ class App():
 
     def _research_finished(self, job, outcome):
         """Runs on the session's reader thread. Paste only into the unchanged window."""
+        import research
         import rich_text
         delivered, step, phase = 'none', outcome.reason or outcome.status, 'failed'
         delivery = {}
         text = outcome.text if isinstance(outcome.text, str) and outcome.text.strip() else None
         if outcome.status in ('done', 'question') and text:
-            plain, html = text, None
+            # A reply is composed like a rich rewrite (greeting, body, closing,
+            # signature); other results are the text as limited Markdown.
+            signature = getattr(getattr(self, 'rewrite_config', None), 'signature', '') or ''
             try:
-                plain, html = rich_text.render(text)
+                plain, html = research.render_result(outcome, getattr(job, 'form', research.FORM_SHORT),
+                                                     job.language, signature, job.raw or '')
             except Exception:
-                html = None
+                plain, html = text, None
             settled = self._research_settle()
             with self._paste_lock:
                 focus = self.replayer.window_id()
@@ -2985,7 +2991,7 @@ class App():
             job.step = 'no_result'
         self.beep('rewrite_done' if phase in ('done', 'clipboard') else 'rewrite_failed', wait=False)
         diagnostic('research_finished', status=outcome.status, reason=outcome.reason, delivered=delivered,
-                   box=job.phase, box_step=job.step, steps=outcome.steps, seconds=outcome.seconds,
+                   form=getattr(job, 'form', None), email=outcome.email is True, box=job.phase, box_step=job.step, steps=outcome.steps, seconds=outcome.seconds,
                    blocked=len(outcome.blocked), blocked_tools=sorted(set(outcome.blocked)),
                    session_id=outcome.session_id, cost=outcome.cost, returncode=outcome.returncode,
                    **{k: v for k, v in delivery.items()
