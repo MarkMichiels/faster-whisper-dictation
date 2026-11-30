@@ -46,12 +46,64 @@ class BenchmarkTests(unittest.TestCase):
     def test_off_by_default_and_directory_restricted(self):
         with patch('benchmark.cache_root', return_value=self.root.parent):
             loaded = settings.load({}, '/nonexistent/wp67.yml')
-            self.assertIsNone(b.from_settings(loaded, self.store.diagnostic))
+            with patch('benchmark.code_at_start') as startup:
+                self.assertIsNone(b.from_settings(SimpleNamespace(settings=loaded), self.store.diagnostic,
+                                                  rewrite_environ={}, service_started_at=0))
+                startup.assert_not_called()
             self.assertFalse(self.root.exists())
             self.assertEqual(b.corpus_path('benchmark-test').parent, self.root.parent)
             for path in ('../benchmark', '/tmp/benchmark', 'benchmark/child'):
                 with self.assertRaises(ValueError):
                     b.corpus_path(path)
+
+    def test_startup_metadata_is_reused_and_written_without_disabling_secret_checks(self):
+        dct = dct_module()
+        args = dct.parse_args(['--config', str(self.root / 'absent.yaml')], environ={})
+        args.settings.values['benchmark.enabled'] = True
+        expected_digest = b.settings_digest(args, {})
+        with (patch('benchmark.cache_root', return_value=self.root.parent),
+              patch.object(b.Store, 'start', autospec=True, side_effect=lambda store: store),
+              patch.dict(os.environ, {'DICTATION_REVISION': '123456789abc'}),
+              patch('benchmark.git_at_start', return_value=b' M benchmark.py') as git):
+            self.store = b.from_settings(args, self.store.diagnostic, rewrite_environ={}, service_started_at=0)
+        self.assertEqual(git.call_count, 1)
+        self.assertEqual(git.call_args.args[1], 'status')
+        args.settings.values['recognition.chat_context'] = True
+        with patch('benchmark.git_at_start', side_effect=AssertionError('Git after startup')):
+            self.write('synthetic one')
+            self.write('synthetic two')
+            self.write('a1' * 32)
+        first, second = [json.loads((p / 'session.json').read_text())['code'] for p in sessions(self.root)]
+        self.assertEqual(first, second)
+        self.assertEqual(first, dict(revision='123456789abc', dirty=True,
+                                     service_started_at='1970-01-01T00:00:00+00:00',
+                                     settings_sha256=expected_digest))
+        self.assertEqual(self.events, [('benchmark_dropped', {'reason': 'secret'})])
+
+    def test_git_fallback_and_unknown(self):
+        args = dct_module().parse_args(['--config', str(self.root / 'absent.yaml')], environ={})
+        for env, results, expected in (
+            ({}, [b'abcdef123456' + b'0' * 28, b''], dict(revision='abcdef123456', dirty=False)),
+            ({'DICTATION_REVISION': 'malformed'}, [None, None], dict(revision='unknown')),
+        ):
+            with (self.subTest(env=env), patch.dict(os.environ, env, clear=True),
+                  patch('benchmark.git_at_start', side_effect=results)):
+                code = b.code_at_start(args, {}, 0)
+                self.assertEqual({k: v for k, v in code.items() if k in ('revision', 'dirty')}, expected)
+
+    def test_settings_digest_uses_values_not_sources_and_includes_overrides(self):
+        cfg = self.root.parent / 'config.yaml'
+        dct = dct_module()
+        defaults = dct.parse_args(['--config', str(cfg)], environ={})
+        cfg.write_text('streaming:\n  silence_ms: 1000  # default\n')
+        yaml_args = dct.parse_args(['--config', str(cfg)], environ={})
+        cli_args = dct.parse_args(['--config', str(cfg), '--silence-ms', '800'], environ={})
+        original = b.settings_digest(defaults, {})
+        self.assertEqual(b.settings_digest(yaml_args, {}), original)
+        self.assertNotEqual(b.settings_digest(cli_args, {}), original)
+        self.assertNotEqual(b.settings_digest(defaults, {'DICTATION_REWRITE_MODEL': 'test-model'}), original)
+        defaults.settings.values['recognition.chat_context'] = True
+        self.assertNotEqual(b.settings_digest(defaults, {}), original)
 
     def test_private_atomic_storage_and_retention(self):
         self.write('expired', time.time_ns() - 2 * 86400 * 10**9)
@@ -382,6 +434,20 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual((diff['missing'], diff['changed'], diff['extra']), (1, 1, 0))
         self.assertEqual(diff['pieces'][0]['live'], ['twee'])
         self.assertNotIn('twee', str(r.word_diff('twee', 'ander')))
+
+    def test_replay_reports_live_code_and_accepts_older_sessions(self):
+        code = dict(revision='123456789abc', settings_sha256='a1' * 32,
+                    service_started_at='1970-01-01T00:00:00+00:00')
+        for snapshot in (None, code):
+            self.store.code = snapshot
+            self.live_fixture()
+            self.store._write(*self.store.jobs.get_nowait())
+        out = io.StringIO()
+        with (patch.dict(os.environ), patch('benchmark_replay.corpus_path', return_value=self.root),
+              patch.object(dct_module(), 'TranscriptionWorker'), patch.object(r, 'replay', return_value=('', {})),
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(r.main(['--model', 'unused']), 0)
+        self.assertEqual([json.loads(line)['live']['code'] for line in out.getvalue().splitlines()], [code, None])
 
     @unittest.skipUnless(os.environ.get('WP67_TEST_MODEL'), 'optional cached CPU model')
     def test_real_cpu_cli_replays_vad_and_stops_early(self):

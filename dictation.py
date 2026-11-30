@@ -1,6 +1,10 @@
+import time
+
+# Capture the start of the Python entry point before importing the audio stack.
+SERVICE_STARTED_AT = time.time()
+
 import enum
 import os
-import time
 import threading
 import queue
 import argparse
@@ -2207,7 +2211,9 @@ class App():
         if self.benchmark_private:
             try:
                 import benchmark
-                self.benchmark_store = benchmark.from_settings(args.settings, diagnostic)
+                self.benchmark_store = benchmark.from_settings(
+                    args, diagnostic, rewrite_environ=REWRITE_ENVIRON,
+                    service_started_at=SERVICE_STARTED_AT)
             except Exception as exc:
                 diagnostic('benchmark_unavailable', error=type(exc).__name__)
         self.status = self._make_status_box()

@@ -19,6 +19,8 @@ Password-manager windows, unidentified targets, secret context hints and text th
 
 A bounded background writer publishes complete directories atomically with files `0600`. It prunes the oldest records for byte/count limits and checks expiration at startup, on write and at idle intervals. A full queue, inaccessible directory, or failed write drops the benchmark record, not the dictation. A record that cannot fit is dropped instead of truncated. A killed service can leave a private staging directory until next opt-in start; no age cleanup runs when disabled or stopped. At the end of the trial, disable the setting, restart when no session is active, and remove the selected corpus folder, including any staging data (no recycle-bin copy).
 
+The optional `code` block identifies the recording service, not the replay code. `revision` is the 12-character `DICTATION_REVISION` from the unit, or Git HEAD in the service checkout, or `unknown`. `dirty`, when available, reports Git-tracked changes and non-ignored untracked files relative to checkout HEAD at startup; it does not certify that HEAD matches the installed unit's revision. `service_started_at` is the UTC time at Python entry. `settings_sha256` hashes the resolved startup inputs (defaults, YAML, parsed CLI and rewrite environment), not source labels, YAML formatting, runtime state or the contents of referenced files. The replacement rules retain their separate fingerprint. All four fields are sampled once at startup. Replay reports these under `live.code`, or `null` for older sessions.
+
 ## Offline replay
 
 From the checkout containing the harness, using the installed dependencies:

@@ -7,6 +7,7 @@ import queue
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -14,10 +15,12 @@ import uuid
 import wave
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 from llm_log import filter_secrets, is_password_window
 from rich_text import single_line
+from settings import SCHEMA
 
 RATE = 16000
 CAPTURE_ARGS = ('model_name', 'device', 'compute_type', 'context_chars', 'transcribe_vad',
@@ -25,6 +28,8 @@ CAPTURE_ARGS = ('model_name', 'device', 'compute_type', 'context_chars', 'transc
                 'paste_min_s', 'silence_ms', 'min_chunk_s', 'max_chunk_s', 'eager_prob',
                 'auto_stop_silence', 'max_time')
 SESSION_ID = re.compile(r'[0-9]{20}-[0-9a-f]{32}')
+REVISION = re.compile(r'[0-9a-f]{12}')
+SETTINGS_SHA256 = re.compile(r'[0-9a-f]{64}')
 
 
 def cache_root():
@@ -46,18 +51,64 @@ def replacements_digest(replacements):
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
 
-def from_settings(settings, diagnostic):
-    if settings is None or not settings.get('benchmark.enabled'):
+def git_at_start(root, *args):
+    # A linked worktree has a .git file. Do not resolve an enclosing repo
+    # if the service was copied out of its checkout.
+    if not (root / '.git').exists():
         return None
-    return Store(corpus_path(settings.get('benchmark.directory')),
-                 settings.get('benchmark.max_sessions'), settings.get('benchmark.max_days'),
-                 settings.get('benchmark.max_bytes'), diagnostic).start()
+    try:
+        return subprocess.check_output(['git', '--no-optional-locks', '-C', str(root), *args],
+                                       stderr=subprocess.DEVNULL, timeout=1).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def settings_digest(args, rewrite_environ):
+    # Hash merged startup inputs, not YAML bytes, source labels, or the
+    # contents of referenced files (in particular the rewrite key file).
+    values = {}
+    for setting in SCHEMA:
+        if setting.dest:
+            value = getattr(args, setting.dest)
+        elif setting.env:
+            value = rewrite_environ.get(setting.env)
+        else:
+            value = args.settings.get(setting.path)
+        values[setting.path] = float(value) if setting.kind == 'float' and isinstance(value, int) else value
+    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def code_at_start(args, rewrite_environ, service_started_at):
+    root = Path(__file__).resolve().parent
+    revision = os.environ.get('DICTATION_REVISION', '')
+    if not REVISION.fullmatch(revision):
+        head = git_at_start(root, 'rev-parse', '--verify', 'HEAD')
+        candidate = head[:12].decode('ascii', errors='replace') if head else ''
+        revision = candidate if REVISION.fullmatch(candidate) else 'unknown'
+    code = dict(revision=revision,
+                service_started_at=datetime.fromtimestamp(service_started_at, timezone.utc).isoformat(),
+                settings_sha256=settings_digest(args, rewrite_environ))
+    status = git_at_start(root, 'status', '--porcelain=v1', '--untracked-files=normal')
+    if status is not None:
+        code['dirty'] = bool(status)
+    return code
+
+
+def from_settings(args, diagnostic, *, rewrite_environ, service_started_at):
+    loaded = args.settings
+    if not loaded.get('benchmark.enabled'):
+        return None
+    return Store(corpus_path(loaded.get('benchmark.directory')),
+                 loaded.get('benchmark.max_sessions'), loaded.get('benchmark.max_days'),
+                 loaded.get('benchmark.max_bytes'), diagnostic,
+                 code=code_at_start(args, rewrite_environ, service_started_at)).start()
 
 
 class Store:
-    def __init__(self, path, count, days, size, diagnostic):
+    def __init__(self, path, count, days, size, diagnostic, *, code=None):
         self.path, self.count, self.age, self.size = path, count, days * 86400, size
         self.diagnostic = diagnostic
+        self.code = code
         self.jobs = queue.Queue(maxsize=2)
 
     def warn(self, reason, exc=None):
@@ -115,6 +166,8 @@ class Store:
         with self._locked():
             # If a recognisable secret is in any stage, drop audio too: masking
             # text alone still leaves the spoken value in the WAV.
+            if self.code is not None:
+                metadata = dict(metadata, code=self.code)
             if metadata_contains_secret(metadata):
                 self._prune()
                 self.warn('secret')
@@ -175,6 +228,10 @@ def metadata_contains_secret(metadata):
     for key, value in metadata.items():
         if key == 'replacements_sha256':
             continue  # Generated SHA-256, not dictation content.
+        if key == 'code' and isinstance(value, dict):
+            digest = value.get('settings_sha256')
+            if isinstance(digest, str) and SETTINGS_SHA256.fullmatch(digest):
+                value = {k: v for k, v in value.items() if k != 'settings_sha256'}
         if key == 'config' and isinstance(value, dict):
             # A local ASR model path can contain a snapshot digest.
             value = {k: v for k, v in value.items() if k != 'model_name'}

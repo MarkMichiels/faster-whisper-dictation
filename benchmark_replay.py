@@ -224,7 +224,7 @@ def main(argv=None):
                 text, measured = replay(dct, model, frames, meta, cfg)
             row = dict(session=name, mode=meta['mode'], model=args.model, compute_type=args.compute_type,
                        reference='live output, not ground truth',
-                       live=dict(stop=meta['stop_source'], samples=meta['samples'],
+                       live=dict(code=meta.get('code'), stop=meta['stop_source'], samples=meta['samples'],
                                  first_paste_s=next((p['since_start_s'] for p in meta['pastes']), None),
                                  finished_s=meta['finished_s'],
                                  chat_context=meta.get('chat_context'),
