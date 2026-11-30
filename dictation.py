@@ -824,12 +824,33 @@ class TranscriptionWorker:
         self.ellipsis_style = ellipsis_style
 
     def reset_context(self):
-        """Forget the rolling context (new session or language switch)."""
+        """Forget the rolling context (new session, language switch or suspect decode)."""
         self._context = ''
+        self._chat_window = None
+
+    def seed_chat_context(self, lookup, budget):
+        from chat_context import PromptWindow
+        tokenizer = getattr(self.model, 'hf_tokenizer', None)
+        if not self.context_chars or tokenizer is None:
+            return False
+        self._chat_window = PromptWindow(lookup.keywords, tokenizer, budget)
+        return True
 
     def transcribe_chunk(self, audio_fp32, recovery=False):
         """Transcribe a single audio chunk. Returns text string."""
         prompt = (prompt_text(self._context) or None) if self.context_chars and not recovery else None
+        self.last_chat_prompt = None
+        window = getattr(self, '_chat_window', None) if self.context_chars and not recovery else None
+        if window is not None:
+            from chat_context import SOURCE, VERSION
+            t_prompt = time.monotonic()
+            try:
+                prompt, keywords, tokens = window.build()
+                self.last_chat_prompt = dict(source=SOURCE, version=VERSION, keywords=keywords,
+                                             tokens=tokens, ms=round((time.monotonic() - t_prompt) * 1000, 3))
+            except Exception:
+                self._chat_window = window = None
+                diagnostic('chat_context_prompt', source=SOURCE, version=VERSION, reason='tokenizer_error')
         def decode(initial_prompt):
             options = dict(beam_size=5, initial_prompt=initial_prompt,
                            vad_filter=self.vad_filter)
@@ -844,6 +865,8 @@ class TranscriptionWorker:
                 raise
 
         duration = len(audio_fp32) / 16000
+        if self.last_chat_prompt is not None:
+            diagnostic('chat_context_prompt', **self.last_chat_prompt)
         text = decode(prompt)
         stats = audio_stats(audio_fp32)
         suspect = suspect_decode(text, duration) or is_standalone_thanks(text)
@@ -890,6 +913,12 @@ class TranscriptionWorker:
         context = prompt_text(text)
         if self.context_chars and context and not suspect_decode(text, duration):
             self._context = (prompt_text(self._context) + ' ' + context).strip()[-self.context_chars:]
+            # reset_context() can invalidate the window during retry or language toggle.
+            if window is not None and self._chat_window is window:
+                try:
+                    window.append(context)
+                except Exception:
+                    self._chat_window = None
 
         return text
 
@@ -2383,6 +2412,15 @@ class App():
             except Exception as exc:
                 store.warn('capture_setup', exc)
         self.recorder.start()
+        settings = getattr(self.args, 'settings', None)
+        if settings is not None and settings.get('recognition.chat_context'):
+            if self.args.context_chars:
+                from chat_context import Pending
+                session.chat_pending = Pending()
+                session.chat_budget = settings.get('recognition.chat_context_tokens')
+            else:
+                session.chat_lookup = dict(reason='rolling_disabled')
+                diagnostic('chat_context_lookup', **session.chat_lookup)
         session.target_wid = self.replayer.window_id()
         if getattr(session, 'benchmark_capture', None) is not None:
             benchmark.event(session, 'check_focus', self.replayer, session.target_wid)
@@ -2598,6 +2636,10 @@ class App():
             meta.update(guard='error', error=type(exc).__name__)
             return None, meta
 
+    def _private_transcription(self, session):
+        return (getattr(self, 'benchmark_private', False)
+                or getattr(session, 'chat_lookup', {}).get('reason') == 'ready')
+
     def _paste(self, session, text, **kwargs):
         """Paste text for session through the guard; held text accumulates, so
         the clipboard always has everything of this session not pasted."""
@@ -2606,7 +2648,7 @@ class App():
             diagnostic('paste_guard', mode=getattr(session, 'mode', None), **meta)
         except Exception:
             pass  # the journal line must never block a paste
-        if getattr(self, 'benchmark_private', False):
+        if self._private_transcription(session):
             kwargs['echo'] = False
         try:
             if hold:
@@ -2703,6 +2745,7 @@ class App():
         range_start = 0
         ledger = session.ledger
         transcription_queue, typing_queue = session.transcription_queue, session.typing_queue
+        start_language = getattr(self.transcription_worker, 'language', None)
 
         def flush():
             nonlocal pending, pending_samples
@@ -2725,6 +2768,18 @@ class App():
                     if not len(merged):
                         return
             try:
+                chat_pending = getattr(session, 'chat_pending', None)
+                if chat_pending is not None:
+                    from chat_context import Lookup, SOURCE, VERSION
+                    session.chat_pending = None  # never apply a late result on the second chunk
+                    lookup = (chat_pending.take() if self.transcription_worker.language == start_language
+                              else Lookup('language_changed'))
+                    reason = lookup.reason
+                    if lookup.keywords and not self.transcription_worker.seed_chat_context(lookup, session.chat_budget):
+                        reason = 'rolling_or_tokenizer_unavailable'
+                    session.chat_lookup = dict(source=SOURCE, version=VERSION, reason=reason,
+                                               keywords=len(lookup.keywords), ms=lookup.ms)
+                    diagnostic('chat_context_lookup', **session.chat_lookup)
                 t0 = time.time()
                 text = self.transcription_worker.transcribe_chunk(merged)
                 raw = getattr(self.transcription_worker, 'last_raw', text)
@@ -2741,7 +2796,7 @@ class App():
                     # made of it is not Mark's voice. Never paste it, and keep it
                     # out of the next decode's prompt. Quiet but plausible short
                     # text (peak above the floor) is still pasted.
-                    if getattr(self, 'benchmark_private', False):
+                    if self._private_transcription(session):
                         print('[filter] Dropped text on silent audio')
                     else:
                         print('[filter] Dropped text on silent audio: %r (%s)' % (text.strip(), audio))
@@ -2760,11 +2815,11 @@ class App():
                                     raw, text, elapsed)
                 print('[transcribe] %.1fs audio (%d part%s) -> %.1fs processing%s'
                       % (audio_dur, n_parts, '' if n_parts == 1 else 's', elapsed,
-                         '' if getattr(self, 'benchmark_private', False) else ': "%s"' % text.strip()))
+                         '' if self._private_transcription(session) else ': "%s"' % text.strip()))
                 if text.strip():
                     typing_queue.put((text, entry) if ledger else text)
             except Exception as e:
-                print('[transcribe] Error: %s' % (type(e).__name__ if getattr(self, 'benchmark_private', False) else e))
+                print('[transcribe] Error: %s' % (type(e).__name__ if self._private_transcription(session) else e))
                 if ledger and entry is None:
                     ledger.outcome(entry_start, entry_start + len(merged), error=str(e))
 

@@ -136,6 +136,8 @@ table and `config.example.yaml` in step with the code.
 | `streaming.context_chars` | int | `500` | ≥ 0 | `--context-chars` |  | Characters of earlier text given to Whisper as prompt; 0 = off. |
 | `transcription.vad_filter` | bool | `false` |  | `--transcribe-vad` |  | Gate decoding with VAD (off: the phrase filter is used). |
 | `recognition.replacements_file` | string or null | `null` |  |  |  | Path of a replacement list (wrong form -> right form) applied to every recognised chunk; null = none. |
+| `recognition.chat_context` | bool | `false` |  |  |  | Bias streaming recognition using a verified visible Pi-Dash chat. No effect without a verified chat source. |
+| `recognition.chat_context_tokens` | int | `200` | 16–200 |  |  | Maximum Whisper prompt tokens in chat-context mode. |
 | `output.hallucination_filter` | bool | `true` |  | `--no-hallucination-filter` |  | Drop chunks that are only a known silence artefact. |
 | `output.space_rule_runs` | bool | `true` |  | `--no-space-rule-runs` |  | Type '***' as '* * *' so it never renders as Markdown. |
 | `output.ellipsis_style` | string | `space` | space \| single \| keep | `--ellipsis-style` |  | How '...' is typed: space, single or keep. |
@@ -196,6 +198,14 @@ Notes:
 - Sound paths, `recognition.replacements_file` and the rewrite file paths may
   start with `~`.
 - `recognition.replacements_file`: see [Replacement list](#replacement-list).
+- `recognition.chat_context` is an opt-in streaming experiment. It makes one
+  50 ms loopback read of the [focused-chat snapshot](wfl_chat_context.md) after
+  audio starts. Leave it off until the dashboard serves that contract. It never
+  guesses from the window title, Chrome app class, or recent sessions. The
+  feature never changes batch mode or the prompt-free recovery pass. A zero
+  `streaming.context_chars` also disables it. Its own journal events and benchmark
+  fields contain only counts, source, skip reasons, and timing, not prompt or
+  answer text.
 - `rewrite.signature` may be a multi-line YAML string; each line goes on its own
   line under the sign-off.
 

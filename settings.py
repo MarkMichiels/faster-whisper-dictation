@@ -116,6 +116,10 @@ SCHEMA: tuple[Setting, ...] = (
        dest='transcribe_vad', flag='--transcribe-vad'),
     _s('recognition.replacements_file', 'str?', None, 'Path of a replacement list (wrong form -> right form) '
        'applied to every recognised chunk; null = none.'),
+    _s('recognition.chat_context', 'bool', False, 'Bias streaming recognition using a verified visible Pi-Dash chat. '
+       'No effect without a verified chat source.'),
+    _s('recognition.chat_context_tokens', 'int', 200, 'Maximum Whisper prompt tokens in chat-context mode.',
+       low=16, high=200),
     _s('output.hallucination_filter', 'bool', True, 'Drop chunks that are only a known silence artefact.',
        dest='no_hallucination_filter', flag='--no-hallucination-filter', invert=True),
     _s('output.space_rule_runs', 'bool', True, "Type '***' as '* * *' so it never renders as Markdown.",

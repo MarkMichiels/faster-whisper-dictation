@@ -221,8 +221,11 @@ class Capture:
             self.excluded = True
 
     def focus(self, window_class):
+        from chat_context import APP_ID
         if not isinstance(window_class, str) or not window_class or is_password_window(window_class):
             self.excluded = True
+        if window_class == APP_ID:
+            self.meta['pi_dash_app_seen'] = True  # app detection, not chat/session proof
 
     def vad(self, offset, size, timestamps, trailing, stop):
         self.meta['vad'].append(dict(at_sample=offset + size, buffer_start=offset,
@@ -238,6 +241,7 @@ class Capture:
                                         before_replacements=getattr(worker, 'last_before_replacements', raw),
                                         after_replacements=getattr(worker, 'last_after_replacements', delivered),
                                         after_discard=delivered, seconds=seconds,
+                                        chat_context=getattr(worker, 'last_chat_prompt', None),
                                         language=getattr(worker, 'language', None)))
 
     def recovery(self, worker, audio, text):
@@ -264,6 +268,7 @@ class Capture:
         if vad['max_speech_duration_s'] == float('inf'):
             vad['max_speech_duration_s'] = None  # JSON null = unlimited
         self.meta.update(samples=session.ledger.samples, language=worker.language,
+                         chat_context=getattr(session, 'chat_lookup', None),
                          streaming_vad=vad,
                          stop_source=('sample_limit' if getattr(session.recorder, 'benchmark_sample_limit', False)
                                       else getattr(session, 'benchmark_stop_source', 'unknown')),

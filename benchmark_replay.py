@@ -196,7 +196,11 @@ def main(argv=None):
                        reference='live output, not ground truth',
                        live=dict(stop=meta['stop_source'], samples=meta['samples'],
                                  first_paste_s=next((p['since_start_s'] for p in meta['pastes']), None),
-                                 finished_s=meta['finished_s']), replay=measured,
+                                 finished_s=meta['finished_s'],
+                                 chat_context=meta.get('chat_context'),
+                                 chat_seeded_chunks=sum((c.get('chat_context') or {}).get('keywords', 0) > 0
+                                                        for c in meta['chunks'])),
+                       replay=dict(measured, chat_context='off'),
                        replacements_warning=replacements_digest(dct.REPLACEMENTS) != meta['replacements_sha256'],
                        language_changed_live=any(c['language'] != meta['language'] for c in meta['chunks']),
                        vs_live_paste=word_diff(meta['final_text'], text, args.show_words))

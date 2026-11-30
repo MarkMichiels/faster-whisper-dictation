@@ -1,0 +1,168 @@
+"""Offline WP72 tests; no desktop, chat service or inference model required."""
+import json
+from pathlib import Path
+import subprocess
+from threading import Event
+from time import monotonic
+from unittest import TestCase
+from unittest.mock import patch
+
+import numpy as np
+from tokenizers import Tokenizer, models, pre_tokenizers
+
+from chat_context import (ENDPOINT, LOOKUP_S, Lookup, Pending, PromptWindow,
+                          capture, extract_keywords, get_snapshot, parse_snapshot)
+import coverage_ledger
+import settings
+from test_recovery import logic, worker
+
+NOW = 1_800_000_000_000
+FIXTURE = Path(__file__).with_name('fixtures') / 'wfl_chat_context.json'
+
+
+def payload(context):
+    return json.dumps(dict(version=1, context=context)).encode()
+
+
+def simple_tokenizer():
+    tok = Tokenizer(models.WordLevel({'[UNK]': 0}, unk_token='[UNK]'))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    return tok
+
+
+class ChatContextTests(TestCase):
+    def test_focus_snapshot_contract_and_fail_closed(self):
+        self.assertEqual(set(parse_snapshot(FIXTURE.read_bytes(), NOW).keywords), {'GPIO', 'Elodie', 'kalibratie'})
+        self.assertEqual(parse_snapshot(payload(None), NOW).reason, 'no_focused_chat')
+        ctx = dict(focused_at=NOW, updated_at=NOW, keywords=['GPIO', 'cuda', 'the', 'gpio'])
+        self.assertEqual(set(parse_snapshot(payload(ctx), NOW).keywords), {'GPIO', 'cuda'})
+        self.assertEqual(parse_snapshot(payload(dict(ctx, keywords=['password:', 'fake-value'])), NOW).reason,
+                         'secret')
+        for key in ('focused_at', 'updated_at'):
+            for stamp in (NOW - 1001, NOW + 1):
+                self.assertEqual(parse_snapshot(payload({**ctx, key: stamp}), NOW).reason, 'stale_snapshot')
+            self.assertEqual(parse_snapshot(payload({**ctx, key: True}), NOW).reason, 'bad_payload')
+        for malformed in (b'{', b'{"version":1,"version":1,"context":null}', b'[]',
+                          b'{"version":true,"context":null}', payload(dict(ctx, text='GPIO')),
+                          payload(dict(ctx, keywords=['GPIO'] * 33))):
+            self.assertEqual(parse_snapshot(malformed, NOW).reason, 'bad_payload')
+
+    def test_single_fixed_get_http_errors_and_timeout(self):
+        with patch('chat_context.subprocess.run') as run:
+            run.return_value = subprocess.CompletedProcess([], 0, FIXTURE.read_bytes() + b'200')
+            self.assertEqual(get_snapshot(monotonic() + LOOKUP_S), FIXTURE.read_bytes())
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-1], ENDPOINT)
+            self.assertGreater(run.call_args.kwargs['timeout'], 0)
+            self.assertLessEqual(run.call_args.kwargs['timeout'], 0.05)
+            for status in (b'302', b'404', b'500'):
+                run.return_value = subprocess.CompletedProcess([], 0, FIXTURE.read_bytes() + status)
+                self.assertEqual(capture(get_snapshot, monotonic() + LOOKUP_S).reason, 'source_unavailable')
+            run.side_effect = subprocess.TimeoutExpired('curl', LOOKUP_S)
+            self.assertEqual(capture(get_snapshot, monotonic() + LOOKUP_S).reason, 'timeout')
+            run.side_effect = FileNotFoundError()
+            self.assertEqual(capture(get_snapshot, monotonic() + LOOKUP_S).reason, 'source_unavailable')
+
+    def test_pending_never_waits_for_reader_and_discards_deadline_breach(self):
+        entered, release = Event(), Event()
+
+        def reader(*_):
+            entered.set()
+            release.wait(2)
+            return FIXTURE.read_bytes()
+
+        with patch('chat_context.extract_keywords', wraps=extract_keywords) as extract:
+            with patch('chat_context.LOOKUP_S', 10):
+                pending = Pending(reader)
+                self.assertTrue(entered.wait(1))
+                try:
+                    self.assertEqual(pending.take().reason, 'first_chunk_before_lookup')
+                    self.assertEqual(Pending(reader).take().reason, 'lookup_busy')
+                    with patch('chat_context.monotonic', return_value=pending.deadline + 1):
+                        self.assertEqual(pending.take().reason, 'timeout')
+                        # Complete the worker while its read is past the deadline.
+                        from chat_context import _IN_FLIGHT
+                        release.set()
+                        self.assertTrue(_IN_FLIGHT.acquire(timeout=1))
+                        _IN_FLIGHT.release()
+                finally:
+                    release.set()
+            extract.assert_not_called()
+            self.assertEqual(pending.take().reason, 'timeout')
+
+    def test_keywords_nl_en_and_whole_answer_secret_refusal(self):
+        terms, reason = extract_keywords('''De scheidingswand van Élodie gebruikt GPIO en I2C.
+The GPIO calibration in WP72 was 12,5.
+```sh
+HideMe --flag
+```
+~~~
+HiddenAgain
+~~~
+https://example.test/HiddenOnline /tmp/HiddenPath src/HiddenRelative
+www.Hidden.test `HiddenFile.py` a1b2c3d4 ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890
+''')
+        self.assertEqual(reason, 'ready')
+        self.assertEqual(set(terms), {'scheidingswand', 'Élodie', 'GPIO', 'I2C', 'calibration', 'WP72', '12,5'})
+        self.assertEqual(extract_keywords('GPIO\n```\npassword: fictitious-value\n```'), ((), 'secret'))
+        self.assertEqual(extract_keywords('the and een ook'), ((), 'no_keywords'))
+        self.assertEqual(extract_keywords('x' * 33_000), ((), 'empty_or_oversize'))
+
+    def test_budget_and_roll_forward(self):
+        keywords = tuple(f'CODE{i}' for i in range(32))
+        window = PromptWindow(keywords, simple_tokenizer(), 16)
+        _, initial, tokens = window.build()
+        self.assertGreater(initial, 0)
+        self.assertLessEqual(tokens, 16)
+        window.append('First sentence. Mijn eigen zin.')
+        prompt, remaining, tokens = window.build()
+        self.assertLess(remaining, initial)
+        self.assertLessEqual(tokens, 16)
+        self.assertTrue(prompt.endswith('Mijn eigen zin.'))
+        self.assertNotIn('First sentence', prompt)
+        window.append('eigen tekst ' * 60)
+        prompt, remaining, tokens = window.build()
+        self.assertEqual(remaining, 0)
+        self.assertNotIn('CODE', prompt)
+        self.assertLessEqual(tokens, 16)
+
+    def test_cached_whisper_tokenizer_budget(self):
+        paths = list((Path.home() / '.cache/huggingface/hub/models--Systran--faster-whisper-large-v3/snapshots')
+                     .glob('*/tokenizer.json'))
+        if not paths:
+            self.skipTest('large-v3 tokenizer not cached; no downloads')
+        tokenizer = Tokenizer.from_file(str(paths[0]))
+        window = PromptWindow(tuple(f'Électrochimie{i:02d}-β' for i in range(32)), tokenizer, 200)
+        for own in ('', 'Een korte eigen zin.', ' Een langere zin zonder einde' * 70):
+            window.append(own)
+            prompt, _, tokens = window.build()
+            self.assertEqual(tokens, len(tokenizer.encode(' ' + prompt, add_special_tokens=False).ids))
+            self.assertLessEqual(tokens, 200)
+
+    def test_retry_recovery_reset_and_off_are_legacy_compatible(self):
+        old_text = 'Een eigen eerdere zin.'
+        audio = np.zeros(16000)
+        self.assertFalse(settings.BY_PATH['recognition.chat_context'].default)
+        obj = worker(['Een normale zin.', 'Een andere zin.'])
+        obj._context = old_text
+        self.assertEqual(obj.transcribe_chunk(audio).encode(), b'Een normale zin.')
+        self.assertEqual(obj.calls[0], dict(beam_size=5, initial_prompt=old_text,
+                                           vad_filter=False, language='nl'))
+        self.assertIsNone(obj.last_chat_prompt)
+        obj.model.hf_tokenizer = simple_tokenizer()
+        obj.seed_chat_context(Lookup('ready', ('GPIO',)), 200)
+        self.assertEqual(obj.transcribe_chunk(audio, recovery=True), 'Een andere zin.')
+        self.assertIsNone(obj.calls[1]['initial_prompt'])
+
+        obj = worker(['Dank u wel.', 'Een normale nieuwe zin.', 'Opnieuw een gewone zin.'])
+        obj.model.hf_tokenizer = simple_tokenizer()
+        self.assertTrue(obj.seed_chat_context(Lookup('ready', ('GPIO',)), 200))
+        with patch.dict(logic, diagnostic=coverage_ledger.diagnostic):
+            obj.transcribe_chunk(audio)
+            obj.transcribe_chunk(audio)
+        self.assertEqual(obj.calls[0]['initial_prompt'], 'GPIO.')
+        self.assertIsNone(obj.calls[1]['initial_prompt'])
+        self.assertEqual(obj.calls[2]['initial_prompt'], 'Een normale nieuwe zin.')
+        obj.reset_context()
+        self.assertEqual(obj._context, '')
+        self.assertIsNone(obj._chat_window)
