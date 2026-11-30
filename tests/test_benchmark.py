@@ -85,6 +85,34 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.write('text')
 
+    def test_secret_in_any_text_stage_drops_entire_session(self):
+        # The same long hex allowed in technical fields is still sensitive in text.
+        secret = 'a1' * 32
+        stages = {
+            'chunk raw': {'chunks': [{'raw': secret}]},
+            'chunk before replacements': {'chunks': [{'before_replacements': secret}]},
+            'chunk after replacements': {'chunks': [{'after_replacements': secret}]},
+            'chunk delivered': {'chunks': [{'after_discard': secret}]},
+            'recovery decode': {'recovery_decodes': [{'raw': secret}]},
+            'coverage recovery': {'coverage': [{'recovery': {'text': secret}}]},
+            'plain paste': {'pastes': [{'text': secret}]},
+            'HTML paste': {'pastes': [{'html': f'<p>{secret}</p>'}]},
+            'joined paste': {'final_text': secret},
+            'rewrite input': {'llm_input': secret},
+            'rewrite answer': {'rewrite': {'answer': secret}},
+            'rewrite text': {'rewrite': {'text': secret}},
+            'research output': {'research': {'text': secret}},
+            'unknown nested field': {'future': {'replacements_sha256': secret}},
+        }
+        for stage, fields in stages.items():
+            with self.subTest(stage=stage):
+                self.events.clear()
+                self.store._write((b'\0\0',), dict(samples=1, created_ns=time.time_ns(),
+                                                  replacements_sha256=secret, **fields))
+                self.assertEqual(self.events, [('benchmark_dropped', {'reason': 'secret'})])
+                self.assertFalse(sessions(self.root))
+                self.assertFalse(list(self.root.glob('.stage-*')))
+
     def test_writer_errors_and_queue_pressure_are_nonfatal(self):
         self.root.mkdir(mode=0o755)
         # Deterministic writer iteration: two jobs then exit the worker loop.
@@ -96,9 +124,10 @@ class BenchmarkTests(unittest.TestCase):
                 self.store._run()
         self.assertEqual([row[1]['reason'] for row in self.events], ['queue_full'] + ['storage_error'] * 3)
 
-    def live_fixture(self, window='editor', rewrite_mode=False, context_secret=False, research_mode=False):
+    def live_fixture(self, window='editor', rewrite_mode=False, context_secret=False,
+                     research_mode=False, context=None, rules=None, model_name='base'):
         dct = dct_module()
-        args = dct.build_parser().parse_args([])
+        args = dct.build_parser().parse_args(['--model-name', model_name])
         self.store.size = 300_000
         ledger = dct.CoverageLedger()
         ledger.benchmark_private = True
@@ -106,7 +135,8 @@ class BenchmarkTests(unittest.TestCase):
         rec = dct.StreamingRecorder(tq, ledger=ledger, on_auto_stop=lambda: None)
         session = dct.App.Session(tq, pq, ledger, rec, rewrite=rewrite_mode, research=research_mode)
         session.context_secret = context_secret
-        capture = b.Capture(self.store, args, session, None)
+        session.context = context
+        capture = b.Capture(self.store, args, session, rules)
         session.benchmark_capture = rec.benchmark_capture = capture
         capture.focus(window)
         app = dct.App.__new__(dct.App)
@@ -169,10 +199,31 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(meta['chunks'][0]['after_replacements'], 'Synthetisch eindwoord.')
         self.assertEqual([(x['start'], x['end']) for x in meta['queue_ranges']], [(0, 16384), (16384, 40960)])
 
+    def test_technical_fingerprint_and_model_path_are_kept(self):
+        rules = replacements.parse('typo -> correction')
+        model_path = '/models/whisper/snapshots/' + 'a1' * 20
+        cases = (
+            ('replacement fingerprint', rules, 'base'),
+            ('model snapshot path', None, model_path),
+        )
+        for label, active_rules, model_name in cases:
+            with self.subTest(field=label):
+                self.root = self.store.path = self.root.parent / label
+                self.events.clear()
+                self.live_fixture(rules=active_rules, model_name=model_name)
+                self.store._write(*self.store.jobs.get_nowait())
+                self.assertEqual(self.events, [])
+                folder, = sessions(self.root)
+                self.assertTrue((folder / 'audio.wav').is_file())
+                meta = json.loads((folder / 'session.json').read_text())
+                self.assertEqual(meta['replacements_sha256'], b.replacements_digest(active_rules))
+                self.assertEqual(meta['config']['model_name'], model_name)
+
     def test_excluded_window_or_context(self):
         self.live_fixture(window='org.keepassxc.KeePassXC')
         self.live_fixture(window='')
         self.live_fixture(rewrite_mode=True, context_secret=True)
+        self.live_fixture(rewrite_mode=True, context='wachtwoord: dummy-context-value')
         self.assertTrue(self.store.jobs.empty())
 
     def test_rewrite_and_research_kept_separate(self):

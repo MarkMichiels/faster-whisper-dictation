@@ -115,7 +115,7 @@ class Store:
         with self._locked():
             # If a recognisable secret is in any stage, drop audio too: masking
             # text alone still leaves the spoken value in the WAV.
-            if contains_secret(metadata):
+            if metadata_contains_secret(metadata):
                 self._prune()
                 self.warn('secret')
                 return
@@ -167,6 +167,20 @@ class Store:
 
 def private_file(path):
     return os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb')
+
+
+def metadata_contains_secret(metadata):
+    # Exempt only these technical fields at their exact schema paths. Keep
+    # scanning every other value, including any newly added content fields.
+    for key, value in metadata.items():
+        if key == 'replacements_sha256':
+            continue  # Generated SHA-256, not dictation content.
+        if key == 'config' and isinstance(value, dict):
+            # A local ASR model path can contain a snapshot digest.
+            value = {k: v for k, v in value.items() if k != 'model_name'}
+        if contains_secret(value):
+            return True
+    return False
 
 
 def contains_secret(value):
