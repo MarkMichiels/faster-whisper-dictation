@@ -73,7 +73,8 @@ def _fresh_selection(selection, now_ms: int, max_age_s: int) -> str | tuple[str,
     return material if max_age_s > 0 and now_ms - added_at <= max_age_s * 1000 else None
 
 
-def parse_snapshot(body: bytes, now_ms: int, selection_max_age_s: int) -> ContextInput:
+def parse_snapshot(body: bytes, now_ms: int, selection_max_age_s: int, *,
+                   keep_observation: bool = False) -> ContextInput:
     if not body or len(body) > MAX_BODY_BYTES:
         raise SourceFailure(SourceIssue.INVALID)
     try:
@@ -103,19 +104,23 @@ def parse_snapshot(body: bytes, now_ms: int, selection_max_age_s: int) -> Contex
     if proof == 'recent_observation' and now_ms - focus > RECENT_FOCUS_MS:
         raise SourceFailure(SourceIssue.STALE)
     selection = _fresh_selection(ctx.get('selection'), now_ms, selection_max_age_s)
+    observation = (dict(response=data, observed_at=now_ms, selection_max_age_s=selection_max_age_s,
+                        selection_eligible=selection is not None) if keep_observation else None)
     if 'text' in ctx:
         if not isinstance(ctx['text'], str):
             raise SourceFailure(SourceIssue.INVALID)
-        return ContextInput(text=ctx['text'], selection=selection)
-    return ContextInput(keywords=_wire_terms(ctx['keywords']), selection=selection)
+        return ContextInput(text=ctx['text'], selection=selection, observation=observation)
+    return ContextInput(keywords=_wire_terms(ctx['keywords']), selection=selection, observation=observation)
 
 
-def read(deadline: float, *, selection_max_age_s: int) -> ContextInput:
+def read(deadline: float, *, selection_max_age_s: int, keep_observation: bool = False) -> ContextInput:
     body = get_snapshot(deadline)
     if monotonic() >= deadline:
         raise SourceFailure(SourceIssue.TIMEOUT)
-    return parse_snapshot(body, time_ns() // 1_000_000, selection_max_age_s)
+    return parse_snapshot(body, time_ns() // 1_000_000, selection_max_age_s,
+                          keep_observation=keep_observation)
 
 
-def wfl_source(selection_max_age_s: int) -> ContextSource:
-    return ContextSource('wfl_focused_chat', partial(read, selection_max_age_s=selection_max_age_s))
+def wfl_source(selection_max_age_s: int, *, keep_observation: bool = False) -> ContextSource:
+    return ContextSource('wfl_focused_chat', partial(read, selection_max_age_s=selection_max_age_s,
+                                                    keep_observation=keep_observation))

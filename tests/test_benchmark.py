@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 import benchmark as b
 import benchmark_replay as r
+from chat_context import ContextSource, Lookup, capture as capture_lookup
+from wfl_chat_source import DASHBOARD_ORIGIN, parse_snapshot
 import replacements
 import settings
 
@@ -125,7 +127,8 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([row[1]['reason'] for row in self.events], ['queue_full'] + ['storage_error'] * 3)
 
     def live_fixture(self, window='editor', rewrite_mode=False, context_secret=False,
-                     research_mode=False, context=None, rules=None, model_name='base'):
+                     research_mode=False, context=None, rules=None, model_name='base',
+                     lookup=None, completed=None, whisper=None):
         dct = dct_module()
         args = dct.build_parser().parse_args(['--model-name', model_name])
         self.store.size = 300_000
@@ -152,6 +155,14 @@ class BenchmarkTests(unittest.TestCase):
                                 last_after_replacements='Synthetisch eindwoord.')
         model.transcribe_chunk = lambda *a, **kw: model.last_after_replacements
         model.reset_context = lambda: None
+        model.seed_chat_context = lambda *_: False
+        if whisper is not None:
+            with patch.object(dct, 'WhisperModel', return_value=whisper), contextlib.redirect_stdout(io.StringIO()):
+                model = dct.TranscriptionWorker(language='nl')
+            args.paste_min_s = 0
+        if lookup is not None:
+            session.chat_pending = SimpleNamespace(take=lambda: lookup, completed=lambda: completed or lookup)
+            session.chat_budget = 20
         app.transcription_worker = model
         # 2.56 s including leading/trailing exact silence and a synthetic square wave.
         frames = [b'\0\0' * 1024] * 10 + [b'\x00\x10\x00\xf0' * 512] * 20 + [b'\0\0' * 1024] * 10
@@ -198,6 +209,125 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(meta['chunks'][0]['before_replacements'], 'Synthetisch herkenningswoord.')
         self.assertEqual(meta['chunks'][0]['after_replacements'], 'Synthetisch eindwoord.')
         self.assertEqual([(x['start'], x['end']) for x in meta['queue_ranges']], [(0, 16384), (16384, 40960)])
+
+    @staticmethod
+    def chat_fixture(selection, expired=False, *, as_keywords=False):
+        now = 1_800_000_000_000
+        context = dict(surface='pi_dash_app', active_origin=DASHBOARD_ORIGIN,
+                       focused_at=now - 50, updated_at=now - 100, focus_proof='live_state',
+                       selection=dict(selection, added_at=now - (120_000 if expired else 100),
+                                      state='composer'))
+        if as_keywords:
+            context['keywords'] = ['GPIO', 'STM32']
+        else:
+            context['text'] = 'STM32 met GPIO en kalibratie.'
+        response = dict(version=1, context=context)
+        body = json.dumps(response).encode()
+        source = ContextSource('wfl_fixture', lambda _: parse_snapshot(body, now, 60, keep_observation=True))
+        return response, capture_lookup(source, time.monotonic() + 1)
+
+    def test_saved_context_replays_exact_live_prompts_and_audio(self):
+        response, lookup = self.chat_fixture(dict(text='Volledige selectie: STM32 en Elodie.'))
+        calls = []
+        outputs = iter(['Synthetisch herkenningswoord.', 'Dank u wel.', 'Synthetisch eindwoord.'])
+
+        def transcribe(audio, **options):
+            calls.append((audio.tobytes(), options))
+            return [SimpleNamespace(text=next(outputs, ''))], None
+
+        whisper = SimpleNamespace(transcribe=transcribe, hf_tokenizer=SimpleNamespace(
+            encode=lambda text, **_: SimpleNamespace(ids=text.split())))
+        with patch.object(dct_module(), 'diagnostic') as diagnostic:
+            self.live_fixture(lookup=lookup, whisper=whisper)
+        self.assertNotIn('Elodie', str(diagnostic.call_args_list))
+        self.assertNotIn('Synthetisch', str(diagnostic.call_args_list))
+        self.store._write(*self.store.jobs.get_nowait())
+        folder, = sessions(self.root)
+        meta = json.loads((folder / 'session.json').read_text())
+        chat = meta['chat_capture']
+        self.assertEqual(chat['observation']['response'], response)
+        self.assertTrue(chat['observation']['selection_eligible'])
+        self.assertEqual(chat['keywords'], list(lookup.keywords))
+        self.assertTrue(chat['seeded'])
+        self.assertEqual(chat['budget'], 20)
+        self.assertEqual(chat['lookup']['reason'], 'ready')
+        self.assertEqual(chat['lookup']['ms'], lookup.ms)
+        normal, second, retry = meta['decodes']
+        self.assertEqual([(x['start'], x['end'], x['kind']) for x in meta['decodes']],
+                         [(0, 16384, 'normal'), (16384, 40960, 'normal'), (16384, 40960, 'suspect_retry')])
+        self.assertIn('Elodie', normal['prompt'])
+        self.assertIn('Synthetisch herkenningswoord.', second['prompt'])
+        self.assertGreater(normal['keywords'], 0)
+        self.assertEqual(normal['tokens'], len(normal['prompt'].split()))
+        self.assertEqual((retry['prompt'], retry['keywords'], retry['tokens']), (None, 0, 0))
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((folder / 'session.json').stat().st_mode & 0o777, 0o600)
+        with wave.open(str(folder / 'audio.wav')) as wav:
+            pcm = wav.readframes(wav.getnframes())
+        live = calls[:]
+        calls.clear()
+        list(r.replay_recorded_prompts(whisper, pcm, meta))
+        self.assertEqual(calls, live)
+
+    def test_stop_check_records_actual_attempts_at_the_recovery_range(self):
+        dct = dct_module()
+        ledger = dct.CoverageLedger()
+        ledger.benchmark_private = True
+        ledger.capture(b'\x00\x10\x00\xf0' * 2048)
+        ledger.outcome(0, 1024, text='Eerste woord.')
+        ledger.delivered(ledger.entries[0], dict(ok=True, path='copyq'))
+        ledger.outcome(1024, 4096, error='fixture_error')
+        session = SimpleNamespace(started_at=time.monotonic(), mode='dictation', rewrite=False,
+                                  output_language=None)
+        ledger.benchmark_capture = capture = b.Capture(
+            self.store, dct.build_parser().parse_args([]), session, None)
+        app = dct.App.__new__(dct.App)
+        attempts = iter([RuntimeError('CUDA out of memory'), 'Gevonden woord.'])
+
+        def transcribe(audio, *, recovery):
+            self.assertTrue(recovery)
+            result = next(attempts)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        app.transcription_worker = SimpleNamespace(language='nl', vad_filter=False, transcribe_chunk=transcribe)
+        with patch.object(dct.OomRecovery, 'GPU_WAIT_S', 0), contextlib.redirect_stdout(io.StringIO()):
+            app._stop_check(ledger, lambda _: dict(ok=True, path='copyq'))
+        self.assertEqual([(x['start'], x['end'], x['kind'], x['prompt']) for x in capture.meta['decodes']],
+                         [(1024, 4096, 'stop_gpu', None), (1024, 4096, 'stop_gpu_retry', None)])
+
+    def test_no_context_and_unapplied_completion_are_distinct(self):
+        miss = Lookup('first_chunk_before_lookup', ms=12.3, source='wfl_fixture')
+        self.live_fixture(lookup=miss)
+        _, meta = self.store.jobs.get_nowait()
+        self.assertEqual(meta['chat_capture']['lookup']['reason'], miss.reason)
+        self.assertEqual(meta['chat_capture']['lookup']['ms'], miss.ms)
+        self.assertIsNone(meta['chat_capture']['observation'])
+        response, lookup = self.chat_fixture(dict(keywords=['Elodie', 'kalibratie']), expired=True,
+                                             as_keywords=True)
+        self.live_fixture(lookup=miss, completed=lookup)
+        _, meta = self.store.jobs.get_nowait()
+        chat = meta['chat_capture']
+        self.assertEqual(chat['lookup']['reason'], miss.reason)
+        self.assertEqual(chat['completion']['reason'], 'ready')
+        self.assertEqual(chat['observation']['response'], response)
+        self.assertFalse(chat['observation']['selection_eligible'])
+        self.assertFalse(chat['seeded'])
+        self.assertNotIn('Elodie', chat['keywords'])
+
+    def test_secret_in_fresh_or_expired_selection_drops_whole_session(self):
+        selection = dict(keywords=['wachtwoord:', 'dummy-secret-value'])
+        _, lookup = self.chat_fixture(selection)
+        self.assertEqual(lookup.reason, 'secret')
+        self.live_fixture(lookup=lookup)
+        self.assertTrue(self.store.jobs.empty())
+        _, lookup = self.chat_fixture(selection, expired=True)
+        self.assertEqual(lookup.reason, 'ready')
+        self.live_fixture(lookup=lookup)
+        self.store._write(*self.store.jobs.get_nowait())
+        self.assertEqual(sessions(self.root), [])
+        self.assertEqual([fields['reason'] for _, fields in self.events], ['secret', 'secret'])
 
     def test_technical_fingerprint_and_model_path_are_kept(self):
         rules = replacements.parse('typo -> correction')

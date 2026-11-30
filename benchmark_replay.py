@@ -36,6 +36,36 @@ def word_diff(live, replay, show_words=False):
                 **counts, pieces=pieces)
 
 
+def recorded_prompt_inputs(frames, meta):
+    """Yield the exact live prompt and audio slice per attempt, in call order.
+
+    Pass PCM16LE WAV data (without the header). This path intentionally does
+    not rerun VAD or regenerate prompts from different model outputs.
+    """
+    import numpy as np
+
+    if 'decodes' not in meta:
+        raise ValueError('session did not record decode prompts')
+    if len(frames) != 2 * meta['samples']:
+        raise ValueError('incomplete WAV')
+    for decode in meta['decodes']:
+        start, end = decode['start'], decode['end']
+        if not 0 <= start < end <= meta['samples']:
+            raise ValueError('invalid recorded decode range')
+        audio = np.frombuffer(frames, dtype='<i2', count=end - start, offset=2 * start)
+        options = dict(beam_size=5, initial_prompt=decode['prompt'], vad_filter=decode['vad_filter'])
+        if decode['language']:
+            options['language'] = decode['language']
+        yield audio.astype(np.float32) / 32768, options
+
+
+def replay_recorded_prompts(model, frames, meta):
+    """Run exact recorded requests on a local model; yield raw text privately."""
+    for audio, options in recorded_prompt_inputs(frames, meta):
+        segments, _ = model.transcribe(audio, **options)
+        yield ''.join(segment.text for segment in segments).lstrip()
+
+
 def replay(dct, worker, frames, meta, cfg):
     """Feed original frame boundaries and VAD observation positions, not the mic."""
     t0 = time.perf_counter()

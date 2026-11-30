@@ -180,7 +180,13 @@ def metadata_contains_secret(metadata):
             value = {k: v for k, v in value.items() if k != 'model_name'}
         if contains_secret(value):
             return True
-    return False
+    # The source also filters a keyword array as one string. Apply the same
+    # check to the retained wire arrays, even to an expired selection.
+    chat = metadata.get('chat_capture') or {}
+    observation = chat.get('observation') or {}
+    context = observation.get('response', {}).get('context') or {}
+    return any(contains_secret(' '.join(part.get('keywords', ())))
+               for part in (context, context.get('selection') or {}))
 
 
 def contains_secret(value):
@@ -205,7 +211,9 @@ class Capture:
                          output_language=session.output_language if isinstance(session.output_language, str) else None,
                          config={key: getattr(args, key) for key in CAPTURE_ARGS},
                          replacements_sha256=replacements_digest(replacements),
-                         vad=[], queue_ranges=[], chunks=[], recovery_decodes=[], pastes=[], delivery=[])
+                         vad=[], queue_ranges=[], chunks=[], recovery_decodes=[], pastes=[], delivery=[],
+                         decodes=[], chat_capture=dict(lookup=dict(reason='disabled', ms=0.0),
+                                                       observation=None, keywords=[], seeded=False, budget=None))
 
     def check_focus(self, replayer, expected):
         if not expected:
@@ -234,6 +242,40 @@ class Capture:
 
     def enqueue(self, start, size, boundary):
         self.meta['queue_ranges'].append(dict(start=start, end=start + size, boundary=boundary))
+
+    def chat_lookup(self, lookup, reason, budget, seeded):
+        if self.excluded:
+            return
+        if lookup is not None and lookup.reason == 'secret':
+            self.excluded = True
+            self.store.warn('secret')
+            return
+        self.meta['chat_capture'] = dict(
+            lookup=dict(reason=reason, ms=lookup.ms if lookup else 0.0,
+                        source=lookup.source if lookup else None,
+                        source_reason=lookup.reason if lookup else None),
+            observation=lookup.observation if lookup else None,
+            keywords=list(lookup.keywords) if lookup else [], seeded=seeded, budget=budget)
+
+    def chat_completion(self, lookup):
+        """Record an unapplied but completed observation without changing the live outcome."""
+        if self.excluded or lookup is None:
+            return
+        if lookup.reason == 'secret':
+            self.excluded = True
+            self.store.warn('secret')
+            return
+        chat = self.meta['chat_capture']
+        if (chat['observation'] is None and chat['lookup']['reason'] in
+                ('first_chunk_before_lookup', 'language_changed', 'no_normal_decode')):
+            chat.update(observation=lookup.observation, keywords=list(lookup.keywords),
+                        completion=dict(reason=lookup.reason, ms=lookup.ms, source=lookup.source))
+
+    def decode(self, start, size, kind, prompt, keywords, tokens, language, vad_filter):
+        if not self.excluded:
+            self.meta['decodes'].append(dict(start=start, end=start + size, kind=kind,
+                                             prompt=prompt, keywords=keywords, tokens=tokens,
+                                             language=language, vad_filter=vad_filter))
 
     def chunk(self, start, size, worker, raw, delivered, seconds):
         self.meta['chunks'].append(dict(start=start, end=start + size, raw=raw,

@@ -837,7 +837,7 @@ class TranscriptionWorker:
         self._chat_window = PromptWindow(lookup.keywords, tokenizer, budget)
         return True
 
-    def transcribe_chunk(self, audio_fp32, recovery=False):
+    def transcribe_chunk(self, audio_fp32, recovery=False, *, on_decode=None):
         """Transcribe a single audio chunk. Returns text string."""
         prompt = (prompt_text(self._context) or None) if self.context_chars and not recovery else None
         self.last_chat_prompt = None
@@ -853,7 +853,18 @@ class TranscriptionWorker:
             except Exception:
                 self._chat_window = window = None
                 diagnostic('chat_context_prompt', source=source, version=VERSION, reason='tokenizer_error')
-        def decode(initial_prompt):
+        def decode(initial_prompt, attempt='normal'):
+            if on_decode is not None:
+                chat = self.last_chat_prompt if attempt == 'normal' else None
+                tokens = chat['tokens'] if chat else 0
+                if initial_prompt and not chat:
+                    try:
+                        tokens = len(self.model.hf_tokenizer.encode(
+                            ' ' + initial_prompt.strip(), add_special_tokens=False).ids)
+                    except Exception:
+                        tokens = None  # tokenizer missing or failed; do not change the prompt
+                on_decode(attempt, initial_prompt, chat['keywords'] if chat else 0, tokens,
+                          self.language, self.vad_filter)
             options = dict(beam_size=5, initial_prompt=initial_prompt,
                            vad_filter=self.vad_filter)
             if self.language:
@@ -877,7 +888,7 @@ class TranscriptionWorker:
             self.reset_context()
             print('[recovery] Suspect decode (%.1fs audio); retry once without prompt' % duration)
             try:
-                retry = decode(None)
+                retry = decode(None, 'suspect_retry')
                 # Never replace useful first-pass words with a known artefact
                 # or an even shorter suspect result.
                 if (re.search(r'\w', retry) and not is_hallucination(retry)
@@ -964,9 +975,11 @@ class OomRecovery:
     def _remaining(self):
         return self.deadline - self.clock()
 
-    def decode(self, audio):
+    def decode(self, audio, *, on_attempt=None):
         if not self.gpu_gave_up:
             try:
+                if on_attempt is not None:
+                    on_attempt('stop_gpu')
                 return self.gpu_decode(audio)
             except Exception as exc:
                 if not is_cuda_oom(exc):
@@ -978,6 +991,8 @@ class OomRecovery:
                 wait = max(0.0, min(self.GPU_WAIT_S, self._remaining()))
                 self.sleep(wait)
                 try:
+                    if on_attempt is not None:
+                        on_attempt('stop_gpu_retry')
                     text = self.gpu_decode(audio)
                     self.counts['gpu_retry_ok'] += 1
                     diagnostic('oom_recovery', route='gpu_retry', ok=True, wait_s=wait)
@@ -988,9 +1003,9 @@ class OomRecovery:
                     self.counts['gpu_retry_oom'] += 1
                     diagnostic('oom_recovery', route='gpu_retry', ok=False, wait_s=wait)
             self.gpu_gave_up = True  # The rest of this stop check goes to the CPU.
-        return self._cpu(audio)
+        return self._cpu(audio, on_attempt=on_attempt)
 
-    def _cpu(self, audio):
+    def _cpu(self, audio, *, on_attempt=None):
         remaining = self._remaining()
         seconds = round(len(audio) / 16000, 2)
         busy = self.thread is not None and self.thread.is_alive()
@@ -1008,6 +1023,10 @@ class OomRecovery:
                     self.cpu_worker = self.load_cpu_worker()
                     box['load_s'] = round(self.clock() - t0, 2)
                 t1 = self.clock()
+                if on_attempt is not None:
+                    # Transfer the observation to the caller, even on failure.
+                    # An abandoned worker must not write to submitted metadata.
+                    box['cpu_attempt'] = (self.cpu_worker.language, self.cpu_worker.vad_filter)
                 box['text'] = self.cpu_worker.transcribe_chunk(audio, recovery=True)
                 box['decode_s'] = self.clock() - t1
             except Exception as exc:
@@ -1020,6 +1039,9 @@ class OomRecovery:
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
         self.thread.join(remaining)
+        cpu_attempt = box.get('cpu_attempt')
+        if cpu_attempt is not None:
+            on_attempt('stop_cpu', *cpu_attempt)
         if self.thread.is_alive():
             self.counts['cpu_abandoned'] += 1
             diagnostic('oom_recovery', route='cpu', ok=False, reason='deadline', window_s=seconds)
@@ -2286,7 +2308,8 @@ class App():
             model_options=dict(cpu_threads=OomRecovery.CPU_THREADS, local_files_only=True))
 
     def _stop_check(self, ledger, deliver, **options):
-        if getattr(ledger, 'benchmark_capture', None) is not None:
+        capture = getattr(ledger, 'benchmark_capture', None)
+        if capture is not None and not capture.excluded:
             import benchmark
 
             def observe(worker, audio, text):
@@ -2299,6 +2322,17 @@ class App():
                 return text
 
             recovery = OomRecovery(decode, self._load_cpu_recovery_worker, on_cpu_decode=observe)
+
+            def decode_range(audio, start):
+                worker = self.transcription_worker
+
+                def on_attempt(kind, language=worker.language, vad_filter=worker.vad_filter):
+                    benchmark.event(ledger, 'decode', start, len(audio), kind, None, 0, 0,
+                                    language, vad_filter)
+
+                return recovery.decode(audio, on_attempt=on_attempt)
+
+            options['decode_range'] = decode_range
         else:
             recovery = OomRecovery(
                 lambda audio: self.transcription_worker.transcribe_chunk(audio, recovery=True),
@@ -2422,13 +2456,16 @@ class App():
                 source = getattr(self, 'context_source', None)
                 if source is None:
                     from wfl_chat_source import wfl_source
-                    source = wfl_source(settings.get('recognition.chat_context_selection_max_age_s'))
+                    source = wfl_source(settings.get('recognition.chat_context_selection_max_age_s'),
+                                        keep_observation=getattr(session, 'benchmark_capture', None) is not None)
                 session.chat_pending = Pending(source, on_timeout=lambda ms: diagnostic(
                     'chat_context_lookup_complete', reason='timeout', ms=ms))
                 session.chat_budget = settings.get('recognition.chat_context_tokens')
             else:
                 session.chat_lookup = dict(reason='rolling_disabled')
                 diagnostic('chat_context_lookup', **session.chat_lookup)
+                if getattr(session, 'benchmark_capture', None) is not None:
+                    benchmark.event(session, 'chat_lookup', None, 'rolling_disabled', None, False)
         session.target_wid = self.replayer.window_id()
         if getattr(session, 'benchmark_capture', None) is not None:
             benchmark.event(session, 'check_focus', self.replayer, session.target_wid)
@@ -2754,6 +2791,8 @@ class App():
         ledger = session.ledger
         transcription_queue, typing_queue = session.transcription_queue, session.typing_queue
         start_language = getattr(self.transcription_worker, 'language', None)
+        benchmark_pending = (getattr(session, 'chat_pending', None)
+                             if getattr(session, 'benchmark_capture', None) is not None else None)
 
         def flush():
             nonlocal pending, pending_samples
@@ -2783,13 +2822,26 @@ class App():
                     lookup = (chat_pending.take() if self.transcription_worker.language == start_language
                               else chat_pending.skip('language_changed'))
                     reason = lookup.reason
-                    if lookup.keywords and not self.transcription_worker.seed_chat_context(lookup, session.chat_budget):
-                        reason = 'rolling_or_tokenizer_unavailable'
+                    seeded = False
+                    if lookup.keywords:
+                        seeded = self.transcription_worker.seed_chat_context(lookup, session.chat_budget)
+                        if not seeded:
+                            reason = 'rolling_or_tokenizer_unavailable'
                     session.chat_lookup = dict(source=lookup.source, version=VERSION, reason=reason,
                                                keywords=len(lookup.keywords), ms=lookup.ms)
                     diagnostic('chat_context_lookup', **session.chat_lookup)
+                    if getattr(session, 'benchmark_capture', None) is not None:
+                        import benchmark
+                        benchmark.event(session, 'chat_lookup', lookup, reason, session.chat_budget, seeded)
                 t0 = time.time()
-                text = self.transcription_worker.transcribe_chunk(merged)
+                capture = getattr(session, 'benchmark_capture', None)
+                worker = self.transcription_worker
+                if capture is not None and not capture.excluded:
+                    import benchmark
+                    text = worker.transcribe_chunk(merged, on_decode=lambda *args: benchmark.event(
+                        session, 'decode', entry_start, len(merged), *args))
+                else:
+                    text = worker.transcribe_chunk(merged)
                 raw = getattr(self.transcription_worker, 'last_raw', text)
                 audio = audio_stats(merged)
                 # Phrase filtering is opt-in for ordinary output, as before;
@@ -2838,6 +2890,13 @@ class App():
                 flush()
                 if getattr(session, 'benchmark_capture', None) is not None:
                     import benchmark
+                    chat_pending = getattr(session, 'chat_pending', None)
+                    if chat_pending is not None:
+                        lookup = chat_pending.take()
+                        session.chat_pending = None
+                        benchmark.event(session, 'chat_lookup', lookup, 'no_normal_decode', session.chat_budget, False)
+                    if benchmark_pending is not None:
+                        benchmark.event(session, 'chat_completion', benchmark_pending.completed())
                     benchmark.event(session, 'snapshot', session, self.transcription_worker)
                 typing_queue.put(None)
                 break

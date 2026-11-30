@@ -327,7 +327,8 @@ class CoverageLedger:
                deliver: Callable[[str], dict[str, Any]],
                is_artifact: Optional[Callable[[str], bool]] = None,
                discard_recovery: Optional[Callable[[str, dict[str, Any]], Optional[str]]] = None,
-               inline: bool = False) -> list[str]:
+               inline: bool = False, *,
+               decode_range: Optional[Callable[[np.ndarray, int], str]] = None) -> list[str]:
         """Called after original delivery queue drains.
 
         Retry each suspect exactly once, in <=10s windows. Corrections are
@@ -370,7 +371,7 @@ class CoverageLedger:
                         for start in range(e['start'], e['end'], 10 * RATE):
                             end = min(start + 10 * RATE, e['end'])
                             audio = self.audio(start, end).astype(np.float32) / 32768
-                            raw = decode(audio)
+                            raw = decode_range(audio, start) if decode_range is not None else decode(audio)
                             stats = audio_stats(audio)
                             reason = discard_recovery(raw, stats) if discard_recovery else None
                             if reason:

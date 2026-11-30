@@ -75,6 +75,7 @@ class ContextInput:
     text: str | None = None
     keywords: tuple[str, ...] | None = None
     selection: str | tuple[str, ...] | None = None  # source already checked freshness
+    observation: dict | None = None  # opt-in validated wire snapshot for the benchmark
 
 
 class SourceIssue(Enum):
@@ -109,6 +110,7 @@ class Lookup:
     keywords: tuple[str, ...] = ()
     ms: float = 0.0
     source: str = 'unknown'
+    observation: dict | None = None
 
 
 def _extract_input(text, terms) -> tuple[tuple[str, ...], str]:
@@ -144,7 +146,8 @@ def capture(source: ContextSource, deadline: float) -> Lookup:
         # The window tries these first, even when the reply contains the same term.
         selected_keys = {word.casefold() for word in selected}
         words = selected + tuple(word for word in words if word.casefold() not in selected_keys)
-    return Lookup('ready' if words else reason, words, source=source.name)
+    return Lookup('ready' if words else reason, words, source=source.name,
+                  observation=sample.observation)
 
 
 # Shared across sessions: a broken future provider cannot accumulate readers.
@@ -187,6 +190,10 @@ class Pending:
 
     def _elapsed_ms(self, now: float) -> float:
         return round((now - self._started) * 1000, 3)
+
+    def completed(self) -> Lookup | None:
+        """Read the final outcome, if published, for benchmark capture only."""
+        return self._result
 
     def take(self) -> Lookup:
         """One read at the first normal decode; never wait or apply a late result."""
